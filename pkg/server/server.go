@@ -8162,13 +8162,15 @@ func canonicalizeDomain(domain string) (string, error) {
 	// ICANN managed is therefore an unlisted name.
 	suffix, icann := publicsuffix.PublicSuffix(domain)
 	if !icann && strings.IndexByte(suffix, '.') < 0 {
-		return "", fmt.Errorf("canonicalizeDomain: domain is not under a public suffix: %q", domain)
+		return "", fmt.Errorf("canonicalizeDomain: %q has suffix %q which is not in the public suffix list", domain, suffix)
 	}
 
-	// A name that is itself a public suffix has no label above it.
+	// A name that is itself a public suffix has no label above it. The name
+	// has already been validated above, so that is the only way
+	// EffectiveTLDPlusOne can fail here.
 	_, err = publicsuffix.EffectiveTLDPlusOne(domain)
 	if err != nil {
-		return "", fmt.Errorf("canonicalizeDomain: domain is not under a public suffix: %w", err)
+		return "", fmt.Errorf("canonicalizeDomain: %q is itself a public suffix: %w", domain, err)
 	}
 
 	return domain, nil
