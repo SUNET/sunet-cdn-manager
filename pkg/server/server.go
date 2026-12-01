@@ -70,6 +70,7 @@ import (
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/time/rate"
@@ -841,7 +842,9 @@ func consoleDomainDeleteHandler(dbc *dbConn) http.HandlerFunc {
 			return
 		}
 
-		_, err = deleteDomain(ctx, logger, dbc, ad, domainName, orgIdent.id.String())
+		// domainName may be the domain id, so the flash message uses the
+		// returned FQDN.
+		fqdn, err := deleteDomain(ctx, logger, dbc, ad, domainName, orgIdent.id.String())
 		if err != nil {
 			var errorMessage string
 			switch {
@@ -868,7 +871,7 @@ func consoleDomainDeleteHandler(dbc *dbConn) http.HandlerFunc {
 			return
 		}
 
-		err = sh.addFlash(ctx, flashMessageKeys.domains, &orgIdent.id, fmt.Sprintf("Domain '%s' deleted!", domainName))
+		err = sh.addFlash(ctx, flashMessageKeys.domains, &orgIdent.id, fmt.Sprintf("Domain '%s' deleted!", fqdn))
 		if err != nil {
 			logger.Err(err).Msg(unableToSetFlashMessage)
 			http.Error(w, unableToSetFlashMessage, http.StatusInternalServerError)
@@ -927,7 +930,9 @@ func consoleDomainRetireHandler(dbc *dbConn) http.HandlerFunc {
 			return
 		}
 
-		_, err = retireDomain(ctx, logger, dbc, ad, domainName, orgIdent.id.String())
+		// domainName may be the domain id, so the flash message uses the
+		// returned FQDN.
+		fqdn, err := retireDomain(ctx, logger, dbc, ad, domainName, orgIdent.id.String())
 		if err != nil {
 			var errorMessage string
 			switch {
@@ -954,7 +959,7 @@ func consoleDomainRetireHandler(dbc *dbConn) http.HandlerFunc {
 			return
 		}
 
-		err = sh.addFlash(ctx, flashMessageKeys.domains, &orgIdent.id, fmt.Sprintf("Domain '%s' retired!", domainName))
+		err = sh.addFlash(ctx, flashMessageKeys.domains, &orgIdent.id, fmt.Sprintf("Domain '%s' retired!", fqdn))
 		if err != nil {
 			logger.Err(err).Msg(unableToSetFlashMessage)
 			http.Error(w, unableToSetFlashMessage, http.StatusInternalServerError)
@@ -5273,11 +5278,13 @@ func selectDomains(ctx context.Context, dbc *dbConn, ad cdntypes.AuthData, orgNa
 	return domains, nil
 }
 
-func deleteDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad cdntypes.AuthData, domainInput string, orgInput string) (pgtype.UUID, error) {
+// deleteDomain deletes the domain given by name or id and returns its FQDN, for
+// display.
+func deleteDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad cdntypes.AuthData, domainInput string, orgInput string) (string, error) {
 	dbCtx, cancel := dbc.detachedContext(ctx)
 	defer cancel()
 
-	var domainID pgtype.UUID
+	var fqdn string
 	err := pgx.BeginFunc(dbCtx, dbc.dbPool, func(tx pgx.Tx) error {
 		domainIdent, err := resolveDomain(dbCtx, tx, ad, domainInput, orgInput, lockUpdate)
 		if err != nil {
@@ -5319,7 +5326,7 @@ func deleteDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad c
 			return &cdnerrors.DomainInUseError{Domain: domainIdent.fqdn, Versions: usedBy, Retired: domainIdent.retired, Active: usedByActive}
 		}
 
-		err = tx.QueryRow(dbCtx, "DELETE FROM domains WHERE id = $1 RETURNING id", domainIdent.id).Scan(&domainID)
+		err = tx.QueryRow(dbCtx, "DELETE FROM domains WHERE id = $1 RETURNING fqdn", domainIdent.id).Scan(&fqdn)
 		if err != nil {
 			// Backstop for a reference the check above did not see.
 			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgForeignKeyViolation {
@@ -5332,10 +5339,10 @@ func deleteDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad c
 	})
 	if err != nil {
 		logger.Err(err).Msg("deleteDomain transaction failed")
-		return pgtype.UUID{}, fmt.Errorf("deleteDomain transaction failed: %w", err)
+		return "", fmt.Errorf("deleteDomain transaction failed: %w", err)
 	}
 
-	return domainID, nil
+	return fqdn, nil
 }
 
 // retireDomain marks a domain that service versions still reference as no
@@ -5343,27 +5350,27 @@ func deleteDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad c
 // by this org or another, while the versions keep their reference to the old
 // row. A domain no version references is to be deleted instead, since
 // retiring it would only leave a row behind.
-func retireDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad cdntypes.AuthData, domainInput string, orgInput string) (pgtype.UUID, error) {
+func retireDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, ad cdntypes.AuthData, domainInput string, orgInput string) (string, error) {
 	dbCtx, cancel := dbc.detachedContext(ctx)
 	defer cancel()
 
-	var domainID pgtype.UUID
+	var fqdn string
 	err := pgx.BeginFunc(dbCtx, dbc.dbPool, func(tx pgx.Tx) error {
 		var err error
-		domainID, err = retireDomainTx(dbCtx, tx, ad, domainInput, orgInput)
+		fqdn, err = retireDomainTx(dbCtx, tx, ad, domainInput, orgInput)
 		return err
 	})
 	if err != nil {
 		logger.Err(err).Msg("retireDomain transaction failed")
-		return pgtype.UUID{}, fmt.Errorf("retireDomain transaction failed: %w", err)
+		return "", fmt.Errorf("retireDomain transaction failed: %w", err)
 	}
 
-	return domainID, nil
+	return fqdn, nil
 }
 
 // retireDomainTx does the work of retireDomain in the caller's transaction,
-// returning the id of the retired domain.
-func retireDomainTx(ctx context.Context, tx pgx.Tx, ad cdntypes.AuthData, domainInput string, orgInput string) (pgtype.UUID, error) {
+// returning the FQDN of the retired domain, for display.
+func retireDomainTx(ctx context.Context, tx pgx.Tx, ad cdntypes.AuthData, domainInput string, orgInput string) (string, error) {
 	// FOR UPDATE on the domain row keeps the checks below true until
 	// commit. Inserting a service version and activating one both take
 	// FOR SHARE on the version's domains (insertServiceVersionTx's domain
@@ -5375,11 +5382,11 @@ func retireDomainTx(ctx context.Context, tx pgx.Tx, ad cdntypes.AuthData, domain
 	// about verification.
 	domainIdent, err := resolveDomain(ctx, tx, ad, domainInput, orgInput, lockUpdate)
 	if err != nil {
-		return pgtype.UUID{}, err
+		return "", err
 	}
 
 	if domainIdent.retired {
-		return pgtype.UUID{}, cdnerrors.ErrDomainRetired
+		return "", cdnerrors.ErrDomainRetired
 	}
 
 	rows, err := tx.Query(ctx, `
@@ -5390,38 +5397,38 @@ func retireDomainTx(ctx context.Context, tx pgx.Tx, ad cdntypes.AuthData, domain
 		WHERE service_domains.domain_id = $1 AND service_versions.active
 		ORDER BY services.name`, domainIdent.id)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("retireDomainTx: unable to SELECT active service versions using domain: %w", err)
+		return "", fmt.Errorf("retireDomainTx: unable to SELECT active service versions using domain: %w", err)
 	}
 
 	// A service has at most one active version, so each name appears
 	// once.
 	activeIn, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("retireDomainTx: unable to read active service versions using domain: %w", err)
+		return "", fmt.Errorf("retireDomainTx: unable to read active service versions using domain: %w", err)
 	}
 
 	if len(activeIn) > 0 {
-		return pgtype.UUID{}, &cdnerrors.DomainActiveError{Domain: domainIdent.fqdn, Services: activeIn}
+		return "", &cdnerrors.DomainActiveError{Domain: domainIdent.fqdn, Services: activeIn}
 	}
 
 	var used bool
 	err = tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM service_domains WHERE domain_id = $1)", domainIdent.id).Scan(&used)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("retireDomainTx: unable to look up service versions using domain: %w", err)
+		return "", fmt.Errorf("retireDomainTx: unable to look up service versions using domain: %w", err)
 	}
 
 	if !used {
-		return pgtype.UUID{}, cdnerrors.ErrDomainUnused
+		return "", cdnerrors.ErrDomainUnused
 	}
 
 	// A retired domain must not count as verified, which the
 	// retired_not_verified constraint enforces.
 	_, err = tx.Exec(ctx, "UPDATE domains SET time_retired = now(), verified = false WHERE id = $1", domainIdent.id)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("retireDomainTx: unable to UPDATE domain: %w", err)
+		return "", fmt.Errorf("retireDomainTx: unable to UPDATE domain: %w", err)
 	}
 
-	return domainIdent.id, nil
+	return domainIdent.fqdn, nil
 }
 
 func selectServiceIPs(ctx context.Context, dbc *dbConn, serviceNameOrID string, orgNameOrID string, ad cdntypes.AuthData) (serviceAddresses, error) {
@@ -8104,6 +8111,26 @@ var hostnameProfile = idna.New(
 	idna.BidiRule(),
 )
 
+// canonicalizeDomain validates a DNS name and returns it in lowercase
+// punycode ASCII form. Besides being syntactically valid the name must have at
+// least one label above a suffix listed in the public suffix list (PSL), so
+// arbitrary DNS-looking strings (foo.notatld, foo.internal, localhost,
+// intranet) and bare suffixes (se, co.uk, github.io) are refused. The name does
+// not have to be a registrable domain (eTLD+1): stuff.example.se and
+// srv-www1.example.se are expected input, both for domains and origin hosts.
+//
+// Both PSL sections count. The private section lists zones that hand
+// subdomains to independent parties (github.io, cloudfront.net), and a name
+// below one of those is still a plausible name for us. The only practical
+// effect of including the section is that the bare private suffix itself is
+// refused.
+//
+// This is also used when looking up existing domains by name, so a stored
+// domain that fails the rule can only be addressed by its UUID. That is
+// accepted rather than keeping a second, more lenient, path for old rows.
+//
+// The PSL is a snapshot embedded in golang.org/x/net at build time, so a
+// newly delegated TLD is rejected until that dependency is updated.
 func canonicalizeDomain(domain string) (string, error) {
 	// Make sure we have a valid domain name and in
 	// the case of an IDN domain update it to the
@@ -8124,6 +8151,24 @@ func canonicalizeDomain(domain string) (string, error) {
 	_, err = netip.ParseAddr(domain)
 	if err == nil {
 		return "", fmt.Errorf("canonicalizeDomain: domain looks like an IP address")
+	}
+
+	// PublicSuffix never fails: for a name whose last label is not in the
+	// PSL it returns that label as the suffix with icann=false (the PSL
+	// default "*" rule). icann=false is also what private section entries
+	// return, so tell them apart the way the publicsuffix documentation
+	// does: only ICANN managed suffixes can have a single label, privately
+	// managed ones must have several. A single-label suffix that is not
+	// ICANN managed is therefore an unlisted name.
+	suffix, icann := publicsuffix.PublicSuffix(domain)
+	if !icann && strings.IndexByte(suffix, '.') < 0 {
+		return "", fmt.Errorf("canonicalizeDomain: domain is not under a public suffix: %q", domain)
+	}
+
+	// A name that is itself a public suffix has no label above it.
+	_, err = publicsuffix.EffectiveTLDPlusOne(domain)
+	if err != nil {
+		return "", fmt.Errorf("canonicalizeDomain: domain is not under a public suffix: %w", err)
 	}
 
 	return domain, nil

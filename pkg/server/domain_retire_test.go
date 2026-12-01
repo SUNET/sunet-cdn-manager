@@ -865,15 +865,17 @@ func TestConsoleRetireDomain(t *testing.T) {
 
 	const retirePath = "/console/org/org1/domains/%s/retire"
 
-	retireButton := func(body string, fqdn string) *goquery.Selection {
+	// The buttons address the domain by id so a domain whose name no longer
+	// passes validation can still be retired or deleted from the console.
+	retireButton := func(body string, domainID string) *goquery.Selection {
 		t.Helper()
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		b := doc.Find(fmt.Sprintf("button[hx-post='"+retirePath+"']", fqdn))
+		b := doc.Find(fmt.Sprintf("button[hx-post='"+retirePath+"']", domainID))
 		if b.Length() != 1 {
-			t.Fatalf("expected one Retire button for %s in %s", fqdn, body)
+			t.Fatalf("expected one Retire button for %s in %s", domainID, body)
 		}
 		return b
 	}
@@ -883,11 +885,11 @@ func TestConsoleRetireDomain(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("domains page: unexpected status %d", res.status)
 	}
-	if _, disabled := retireButton(res.body, "retire-inactive.se").Attr("disabled"); disabled {
+	if _, disabled := retireButton(res.body, retireInactiveDomainID).Attr("disabled"); disabled {
 		t.Fatalf("Retire should be enabled for retire-inactive.se")
 	}
 
-	res = doConsole(t, jar, http.MethodPost, ts.URL+fmt.Sprintf(retirePath, "retire-inactive.se"), url.Values{})
+	res = doConsole(t, jar, http.MethodPost, ts.URL+fmt.Sprintf(retirePath, retireInactiveDomainID), url.Values{})
 	if res.status != http.StatusSeeOther {
 		t.Fatalf("retire: unexpected status %d (%s)", res.status, res.body)
 	}
@@ -940,14 +942,14 @@ func TestConsoleRetireDomain(t *testing.T) {
 
 	// Verified and used: Retire. Unused: Delete.
 	active := row("retire-active.se")
-	if n := active.Find("button").Length(); n != 1 || active.Find("button[hx-post='/console/org/org1/domains/retire-active.se/retire']").Length() != 1 {
+	if n := active.Find("button").Length(); n != 1 || active.Find("button[hx-post='/console/org/org1/domains/"+retireActiveDomainID+"/retire']").Length() != 1 {
 		t.Fatalf("used domain should offer only Retire: %s", active.Text())
 	}
 	if !strings.Contains(active.Text(), "IN TXT") {
 		t.Fatalf("live row lacks the TXT record: %s", active.Text())
 	}
 	// The active version uses it, so Retire is disabled and the row says why.
-	if _, disabled := retireButton(res.body, "retire-active.se").Attr("disabled"); !disabled {
+	if _, disabled := retireButton(res.body, retireActiveDomainID).Attr("disabled"); !disabled {
 		t.Fatalf("Retire should be disabled for retire-active.se, used by the active version")
 	}
 	// The reason sits under the status, not next to the button, and names
@@ -959,7 +961,7 @@ func TestConsoleRetireDomain(t *testing.T) {
 		t.Fatalf("the actions cell should only hold the button: %s", active.Text())
 	}
 	unused := row("retire-unused.se")
-	if n := unused.Find("button").Length(); n != 1 || unused.Find("button[hx-delete='/console/org/org1/domains/retire-unused.se']").Length() != 1 {
+	if n := unused.Find("button").Length(); n != 1 || unused.Find("button[hx-delete='/console/org/org1/domains/"+retireUnusedDomainID+"']").Length() != 1 {
 		t.Fatalf("unused domain should offer only Delete: %s", unused.Text())
 	}
 
@@ -971,19 +973,84 @@ func TestConsoleRetireDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 	unused = row("retire-unused.se")
-	if n := unused.Find("button").Length(); n != 1 || unused.Find("button[hx-delete='/console/org/org1/domains/retire-unused.se']").Length() != 1 {
+	if n := unused.Find("button").Length(); n != 1 || unused.Find("button[hx-delete='/console/org/org1/domains/"+retireUnusedDomainID+"']").Length() != 1 {
 		t.Fatalf("retired unused domain should offer only Delete: %s", unused.Text())
 	}
 
 	// The server still refuses it if posted directly. The error is
 	// rendered inline on the domains page, as for delete, so htmx swaps it
 	// in.
-	res = doConsole(t, jar, http.MethodPost, ts.URL+fmt.Sprintf(retirePath, "retire-active.se"), url.Values{})
+	res = doConsole(t, jar, http.MethodPost, ts.URL+fmt.Sprintf(retirePath, retireActiveDomainID), url.Values{})
 	if res.status != http.StatusOK {
 		t.Fatalf("retire active: unexpected status %d (%s)", res.status, res.body)
 	}
 	if !strings.Contains(res.body, "org1-service1") {
 		t.Fatalf("retire active: error does not name the service: %s", res.body)
+	}
+}
+
+// A stored domain whose name no longer passes validation (it can no longer be
+// resolved by name) must still be deletable and retirable from the console,
+// and the flash message must show its name rather than the id the button
+// addresses it by.
+func TestConsoleLegacyDomainDeleteAndRetireByID(t *testing.T) {
+	ts, dbPool := newSessionTestServer(t, testServerInput{})
+	addRetireFixtures(t, dbPool)
+	jar := loginJar(t, ts.URL, "username1", validUserPassword)
+
+	const org1ID = "00000002-0000-0000-0000-000000000001"
+	const legacyUnusedID = "00000015-0000-0000-0000-000000000201"
+	const legacyUsedID = "00000015-0000-0000-0000-000000000202"
+	execSQL(t, dbPool, "INSERT INTO domains (id, org_id, fqdn, verified, verification_token) VALUES ($1, $2, 'legacy-unused.example', true, 'tok-lu')", legacyUnusedID, org1ID)
+	execSQL(t, dbPool, "INSERT INTO domains (id, org_id, fqdn, verified, verification_token) VALUES ($1, $2, 'legacy-used.example', true, 'tok-lused')", legacyUsedID, org1ID)
+	// Version 1 of org1-service1 is not active, so the domain can be retired.
+	execSQL(t, dbPool, "INSERT INTO service_domains (service_version_id, domain_id) VALUES ('00000004-0000-0000-0000-000000000001', $1)", legacyUsedID)
+
+	domainsPage := func() string {
+		t.Helper()
+		res := doConsole(t, jar, http.MethodGet, ts.URL+"/console/org/org1/domains", nil)
+		if res.status != http.StatusOK {
+			t.Fatalf("domains page: unexpected status %d", res.status)
+		}
+		return res.body
+	}
+
+	// The name is not accepted any more, which is why the buttons must not
+	// use it.
+	res := doConsole(t, jar, http.MethodDelete, ts.URL+"/console/org/org1/domains/legacy-unused.example", nil)
+	if res.status != http.StatusOK || !strings.Contains(res.body, "Unable to parse name or ID") {
+		t.Fatalf("delete by invalid name: got %d, want an in-page failure (%s)", res.status, res.body)
+	}
+
+	// The page offers Delete and Retire addressed by id.
+	body := domainsPage()
+	for _, sel := range []string{
+		"button[hx-delete='/console/org/org1/domains/" + legacyUnusedID + "']",
+		"button[hx-post='/console/org/org1/domains/" + legacyUsedID + "/retire']",
+	} {
+		doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Find(sel).Length() != 1 {
+			t.Fatalf("domains page lacks %s: %s", sel, body)
+		}
+	}
+
+	res = doConsole(t, jar, http.MethodDelete, ts.URL+"/console/org/org1/domains/"+legacyUnusedID, nil)
+	if res.status != http.StatusSeeOther {
+		t.Fatalf("delete by id: unexpected status %d (%s)", res.status, res.body)
+	}
+	if body := domainsPage(); !strings.Contains(body, "Domain &#39;legacy-unused.example&#39; deleted!") {
+		t.Fatalf("delete flash does not name the domain: %s", body)
+	}
+
+	res = doConsole(t, jar, http.MethodPost, ts.URL+"/console/org/org1/domains/"+legacyUsedID+"/retire", url.Values{})
+	if res.status != http.StatusSeeOther {
+		t.Fatalf("retire by id: unexpected status %d (%s)", res.status, res.body)
+	}
+	if body := domainsPage(); !strings.Contains(body, "Domain &#39;legacy-used.example&#39; retired!") {
+		t.Fatalf("retire flash does not name the domain: %s", body)
 	}
 }
 
