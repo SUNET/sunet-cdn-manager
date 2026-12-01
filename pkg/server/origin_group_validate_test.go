@@ -196,6 +196,36 @@ func TestCanonicalizeOriginHost(t *testing.T) {
 			wantResult:  "srv1.xn--rksmrgs-5wao1o.example.com",
 		},
 		{
+			description: "per-host name under a listed suffix",
+			host:        "srv-www1.example.se",
+			wantResult:  "srv-www1.example.se",
+		},
+		{
+			description: "deep per-host name under a listed suffix",
+			host:        "a.b.c.example.se",
+			wantResult:  "a.b.c.example.se",
+		},
+		{
+			description: "name under a private section suffix",
+			host:        "mysite.github.io",
+			wantResult:  "mysite.github.io",
+		},
+		{
+			description: "name under an unlisted suffix is rejected",
+			host:        "db.internal",
+			errContains: "origin host is neither an IPv4 address nor an IPv6 address nor a valid DNS hostname",
+		},
+		{
+			description: "localhost is rejected",
+			host:        "localhost",
+			errContains: "origin host is neither an IPv4 address nor an IPv6 address nor a valid DNS hostname",
+		},
+		{
+			description: "bare public suffix is rejected",
+			host:        "co.uk",
+			errContains: "origin host is neither an IPv4 address nor an IPv6 address nor a valid DNS hostname",
+		},
+		{
 			description: "IPv4-mapped IPv6 address is converted to IPv4",
 			host:        "::ffff:198.51.100.1",
 			wantResult:  "198.51.100.1",

@@ -2594,7 +2594,7 @@ func TestMultiOrgAPIAccess(t *testing.T) {
 	})
 
 	t.Run("created domain carries its org", func(t *testing.T) {
-		status, body := apiJSON(t, http.MethodPost, ts.URL+"/api/v1/domains?org=org1", "multi-org-user", validUserPassword, map[string]string{"fqdn": "created-org1.example"})
+		status, body := apiJSON(t, http.MethodPost, ts.URL+"/api/v1/domains?org=org1", "multi-org-user", validUserPassword, map[string]string{"fqdn": "created-org1.example.com"})
 		if status != http.StatusCreated && status != http.StatusOK {
 			t.Fatalf("POST domain: %d (%s)", status, body)
 		}

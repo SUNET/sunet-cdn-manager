@@ -336,11 +336,15 @@ templ DomainsContent(orgName string, domains []cdntypes.Domain, verificationTag 
 							// deleted (retired or not), a live one that is used
 							// can only be retired, and a retired one that is
 							// still used can only be added again.
+							// The buttons address the domain by id: a name is
+							// validated on lookup, so a stored domain whose name
+							// no longer passes validation could not be deleted
+							// or retired from here otherwise.
 							switch  {
 								case !domain.InUse:
 									<button
 										type="button"
-										hx-delete={ string(templ.URL(fmt.Sprintf("/console/org/%s/domains/%s", orgName, domain.FQDN))) }
+										hx-delete={ string(templ.URL(fmt.Sprintf("/console/org/%s/domains/%s", orgName, domain.ID.String()))) }
 										hx-target="body"
 										hx-confirm={ fmt.Sprintf("Are you sure you want to delete '%s'?", domain.FQDN) }
 										hx-disabled-elt="this"
@@ -353,7 +357,7 @@ templ DomainsContent(orgName string, domains []cdntypes.Domain, verificationTag 
 									// disabled up front; the status says why.
 									<button
 										type="button"
-										hx-post={ string(templ.URL(fmt.Sprintf("/console/org/%s/domains/%s/retire", orgName, domain.FQDN))) }
+										hx-post={ string(templ.URL(fmt.Sprintf("/console/org/%s/domains/%s/retire", orgName, domain.ID.String()))) }
 										hx-target="body"
 										hx-confirm={ fmt.Sprintf("Are you sure you want to retire '%s'? Service versions using it can no longer be activated, and it must be added and verified again before it can be used.", domain.FQDN) }
 										hx-disabled-elt="this"
