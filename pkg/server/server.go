@@ -7359,8 +7359,14 @@ func insertDomain(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, fqdn
 
 const (
 	// uidRangeStart is the first UID handed out to services, and must
-	// match the lower bound in the services.uid_range CHECK constraint.
+	// match the lower bound in the services_uid_range_check constraint.
 	uidRangeStart int64 = 1000010000
+
+	// uidRangeEnd is the exclusive upper bound for service UID ranges,
+	// keeping handed-out IDs well inside the 32-bit range Linux can
+	// represent. The last usable UID is 1999999999. Must match the upper
+	// bound in the services_uid_range_check constraint.
+	uidRangeEnd int64 = 2000000000
 
 	// uidRangeSize is the number of UIDs allocated to each service.
 	uidRangeSize int64 = 10000
@@ -7447,14 +7453,22 @@ func insertService(ctx context.Context, logger *zerolog.Logger, dbc *dbConn, nam
 		// and the agent clears out old services before setting up new
 		// ones. A free block can only start at the base of the UID space
 		// or where an existing range ends, so those are the only
-		// candidates to check.
+		// candidates to check. The services_uid_range_check constraint
+		// already rejects a block past uidRangeEnd, but checking the
+		// bound here as well means running out of UID space is
+		// reported as such rather than as a generic check violation.
 		var uidRange pgtype.Range[pgtype.Int8]
 		err = tx.QueryRow(dbCtx, `
 			SELECT int8range(start, start+$2)
 			FROM (SELECT $1 AS start UNION SELECT upper(uid_range) FROM services) AS candidates
-			WHERE NOT EXISTS (SELECT 1 FROM services WHERE uid_range && int8range(start, start+$2))
-			ORDER BY start LIMIT 1`, uidRangeStart, uidRangeSize).Scan(&uidRange)
+			WHERE start+$2 <= $3
+			  AND NOT EXISTS (SELECT 1 FROM services WHERE uid_range && int8range(start, start+$2))
+			ORDER BY start LIMIT 1`, uidRangeStart, uidRangeSize, uidRangeEnd).Scan(&uidRange)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				logger.Error().Int64("uid_range_end", uidRangeEnd).Msg("no free service UID range left below the upper bound")
+				return cdnerrors.ErrNoServiceUIDRanges
+			}
 			return err
 		}
 

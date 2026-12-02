@@ -5889,6 +5889,91 @@ func TestInsertServiceReusesFreedUIDRange(t *testing.T) {
 	}
 }
 
+// TestInsertServiceUIDRangeCap checks that allocation stops at the upper
+// bound of the UID space: the last full block below it is still handed out,
+// while a gap too small for a block, or no gap at all, is reported as
+// ErrNoServiceUIDRanges without leaving a service behind.
+func TestInsertServiceUIDRangeCap(t *testing.T) {
+	tests := []struct {
+		description   string
+		fillerRange   string
+		expectedLower int64
+		expectedErr   error
+	}{
+		{
+			description:   "last block below cap",
+			fillerRange:   "[1000130000, 1999990000)",
+			expectedLower: 1999990000,
+		},
+		{
+			description: "partial block below cap",
+			fillerRange: "[1000130000, 1999995000)",
+			expectedErr: cdnerrors.ErrNoServiceUIDRanges,
+		},
+		{
+			description: "space full",
+			fillerRange: "[1000130000, 2000000000)",
+			expectedErr: cdnerrors.ErrNoServiceUIDRanges,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.description, func(t *testing.T) {
+			ctx := context.Background()
+			logger := zerolog.New(zerolog.NewTestWriter(t)).With().Timestamp().Caller().Logger()
+
+			dbPool, err := initDatabase(ctx, t, logger, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dbPool.Close()
+
+			dbc := &dbConn{dbPool: dbPool, queryTimeout: time.Minute}
+			ad := cdntypes.AuthData{Superuser: true}
+
+			// populateTestData allocates ranges up to 1000130000. A
+			// single wide filler range takes the space above them,
+			// since the exclusion constraint only forbids overlap and
+			// does not care how wide a range is.
+			_, err = dbPool.Exec(ctx, "INSERT INTO services (org_id, name, uid_range) SELECT id, 'uid-filler', $1 FROM orgs WHERE name = 'org1'", test.fillerRange)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			org := "org1"
+			name := "uid-cap"
+			service, err := insertService(ctx, &logger, dbc, name, &org, ad)
+			if test.expectedErr != nil {
+				if !errors.Is(err, test.expectedErr) {
+					t.Fatalf("expected %v, got: %v", test.expectedErr, err)
+				}
+
+				var count int64
+				err = dbPool.QueryRow(ctx, "SELECT count(*) FROM services WHERE name = $1", name).Scan(&count)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Fatalf("a failed allocation must not leave a service behind, found %d", count)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var lower, upper int64
+			err = dbPool.QueryRow(ctx, "SELECT lower(uid_range), upper(uid_range) FROM services WHERE id = $1", service.ID).Scan(&lower, &upper)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lower != test.expectedLower || upper != test.expectedLower+10000 {
+				t.Errorf("expected uid_range [%d,%d), got [%d,%d)", test.expectedLower, test.expectedLower+10000, lower, upper)
+			}
+		})
+	}
+}
+
 // TestServiceResponsesMatchList checks that creating a service and fetching
 // it on its own return the same fields as the service list, so neither leaves
 // fields at their zero values.

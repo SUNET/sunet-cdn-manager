@@ -1,6 +1,7 @@
 package components
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/SUNET/sunet-cdn-manager/pkg/cdnerrors"
 	"github.com/SUNET/sunet-cdn-manager/pkg/cdntypes"
 )
 
@@ -300,5 +302,19 @@ func TestServiceContentVersionQuotaError(t *testing.T) {
 	}
 	if errSpan.Length() != 0 {
 		t.Errorf("error element rendered without an error")
+	}
+}
+
+// TestCreateServiceContentUIDRangesExhausted checks that the create service
+// form tells the user the UID space is exhausted instead of showing the
+// generic creation failure.
+func TestCreateServiceContentUIDRangesExhausted(t *testing.T) {
+	html := render(t, CreateServiceContent("myorg", fmt.Errorf("x: %w", cdnerrors.ErrNoServiceUIDRanges)))
+
+	if !strings.Contains(html, "no service UID ranges available for allocation") {
+		t.Errorf("rendered HTML missing UID range exhaustion message\n--- HTML ---\n%s", html)
+	}
+	if strings.Contains(html, "Service creation failed") {
+		t.Errorf("rendered HTML shows the generic failure message\n--- HTML ---\n%s", html)
 	}
 }
