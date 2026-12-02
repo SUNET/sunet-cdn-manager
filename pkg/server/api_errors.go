@@ -64,6 +64,7 @@ var expectedErrorStatuses = []struct {
 	{cdnerrors.ErrNotLocalUser, http.StatusUnprocessableEntity},
 	{cdnerrors.ErrServiceByNameNeedsOrg, http.StatusUnprocessableEntity},
 	{cdnerrors.ErrNoServiceIPAddresses, http.StatusUnprocessableEntity},
+	{cdnerrors.ErrNoServiceUIDRanges, http.StatusUnprocessableEntity},
 	{cdnerrors.ErrConfirmNameMismatch, http.StatusUnprocessableEntity},
 	{cdnerrors.ErrReferencedOrgNotFound, http.StatusUnprocessableEntity},
 	{cdnerrors.ErrDomainChallengeTooLong, http.StatusUnprocessableEntity},

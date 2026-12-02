@@ -908,3 +908,104 @@ func TestServiceVersionQuotaMigration(t *testing.T) {
 		t.Fatalf("expected version_quota 0 to be accepted, got: %v", err)
 	}
 }
+
+// TestUIDRangeUpperBoundMigration verifies that migration 00024 keeps
+// existing services and limits uid_range to [1000010000, 2000000000): the
+// last full block below the bound is accepted while ranges reaching past it
+// or starting below the base are rejected by services_uid_range_check.
+func TestUIDRangeUpperBoundMigration(t *testing.T) {
+	ctx := context.Background()
+	pgConfig, err := prepareDatabase(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// See TestVersionedOriginGroupsMigration for why the cdn schema is
+	// created here.
+	bootstrapPool, err := pgxpool.NewWithConfig(ctx, pgConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootstrapPool.Exec(ctx, "CREATE SCHEMA cdn"); err != nil {
+		bootstrapPool.Close()
+		t.Fatalf("creating cdn schema failed: %s", err)
+	}
+	bootstrapPool.Close()
+	pgConfig.ConnConfig.RuntimeParams["search_path"] = "cdn,public"
+
+	if err := upTo(ctx, logger, pgConfig, 23); err != nil {
+		t.Fatalf("migrating up to version 23 failed: %s", err)
+	}
+
+	dbPool, err := pgxpool.NewWithConfig(ctx, pgConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbPool.Close()
+
+	const orgID = "95000000-0000-0000-0000-000000000001"
+	const serviceID = "95000000-0000-0000-0000-000000000002"
+
+	seed := []string{
+		"INSERT INTO orgs (id, name) VALUES ('" + orgID + "', 'mig-org')",
+		"INSERT INTO services (id, org_id, name, uid_range) VALUES ('" + serviceID + "', '" + orgID + "', 'mig-service', '[1000010000, 1000020000)')",
+	}
+	for _, stmt := range seed {
+		if _, err := dbPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("seed statement failed: %s: %s", stmt, err)
+		}
+	}
+
+	if err := upTo(ctx, logger, pgConfig, 24); err != nil {
+		t.Fatalf("migrating up to version 24 failed: %s", err)
+	}
+
+	var count int64
+	err = dbPool.QueryRow(ctx, "SELECT count(*) FROM services WHERE id = $1", serviceID).Scan(&count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected existing service to survive the migration, found %d rows", count)
+	}
+
+	tests := []struct {
+		description string
+		name        string
+		uidRange    string
+		wantAllowed bool
+	}{
+		{
+			description: "last full block below the bound is allowed",
+			name:        "last-block",
+			uidRange:    "[1999990000, 2000000000)",
+			wantAllowed: true,
+		},
+		{
+			description: "the first ID at the bound is rejected",
+			name:        "past-bound",
+			uidRange:    "[2000000000, 2000000001)",
+		},
+		{
+			description: "range starting below the base is rejected",
+			name:        "below-base",
+			uidRange:    "[1000000000, 1000010000)",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.description, func(t *testing.T) {
+			_, err := dbPool.Exec(ctx, "INSERT INTO services (org_id, name, uid_range) VALUES ($1, $2, $3)", orgID, test.name, test.uidRange)
+			if test.wantAllowed {
+				if err != nil {
+					t.Fatalf("expected uid_range %s to be accepted, got: %v", test.uidRange, err)
+				}
+				return
+			}
+			pgErr, ok := errors.AsType[*pgconn.PgError](err)
+			if !ok || pgErr.Code != "23514" || pgErr.ConstraintName != "services_uid_range_check" {
+				t.Fatalf("expected services_uid_range_check check violation for %s, got: %v", test.uidRange, err)
+			}
+		})
+	}
+}

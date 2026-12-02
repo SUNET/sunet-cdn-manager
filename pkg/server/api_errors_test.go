@@ -96,6 +96,13 @@ func TestLookupExpectedError(t *testing.T) {
 			wantOK:     true,
 		},
 		{
+			name:       "running out of service UID ranges is unprocessable",
+			err:        fmt.Errorf("x: %w", cdnerrors.ErrNoServiceUIDRanges),
+			wantStatus: 422,
+			wantMsg:    "no service UID ranges available for allocation",
+			wantOK:     true,
+		},
+		{
 			name: "unexpected error is not found",
 			err:  errors.New("boom"),
 		},
