@@ -51,4 +51,9 @@ sub sunet_cdn_stored_object {
   # https://vinyl-cache.org/docs/9.1/users-guide/purging.html
   set beresp.http.Sunet-Cdn-Obj-Url = bereq.url;
   set beresp.http.Sunet-Cdn-Obj-Host = bereq.http.host;
+
+  # ID of the client request that triggered this fetch, returned to
+  # clients so cache hits can be traced to the origin request that
+  # filled the cache. Tenant VCL must not modify or remove this.
+  set beresp.http.Sunet-Cdn-Fetch-Id = bereq.http.Sunet-Cdn-Request-Id;
 }
