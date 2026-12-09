@@ -1,10 +1,10 @@
   # Remove X-Forwarded-Proto from the Vary header sent to the client.
   #
-  # Our vcl_backend_response adds X-Forwarded-Proto to Vary so HTTP and HTTPS
+  # Our sunet_cdn_stored_object adds X-Forwarded-Proto to Vary so HTTP and HTTPS
   # are cached as separate variants of the same object (a single PURGE still
   # clears both). That is an internal detail: clients never send this header and
   # already distinguish schemes by URL. It must stay in the stored object's Vary,
-  # so it is only stripped here rather than in vcl_backend_response, where it
+  # so it is only stripped here rather than in sunet_cdn_stored_object, where it
   # would affect the cached object.
   #
   # Example: "User-Agent, X-Forwarded-Proto, Accept-Encoding"
@@ -31,6 +31,6 @@
   }
 
   # Remove the platform-provided object metadata added in
-  # vcl_backend_response, it is not meant for client responses.
+  # sunet_cdn_stored_object, it is not meant for client responses.
   unset resp.http.Sunet-Cdn-Obj-Url;
   unset resp.http.Sunet-Cdn-Obj-Host;
