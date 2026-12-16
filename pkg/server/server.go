@@ -497,7 +497,7 @@ func consoleDashboardHandler(dbc *dbConn) http.HandlerFunc {
 		}
 
 		redirectToOrg := func(orgName string) {
-			orgConsole, err := url.JoinPath(consolePath, "org", orgName)
+			orgConsole, err := url.JoinPath(consolePath, "org", url.PathEscape(orgName))
 			if err != nil {
 				logger.Err(err).Msg("unable to create org console path")
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -881,7 +881,7 @@ func consoleDomainDeleteHandler(dbc *dbConn) http.HandlerFunc {
 		// Use StatusSeeOther (303) here to make htmx hx-delete AJAX
 		// request replace original DELETE method with GET when
 		// following the redirect.
-		redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "domains")
+		redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "domains")
 		if err != nil {
 			logger.Err(err).Msg("domains console: unable to create redirect URL")
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -968,7 +968,7 @@ func consoleDomainRetireHandler(dbc *dbConn) http.HandlerFunc {
 
 		// Use StatusSeeOther (303) so the redirect after the htmx
 		// hx-post request is followed with GET.
-		redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "domains")
+		redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "domains")
 		if err != nil {
 			logger.Err(err).Msg("domains console: unable to create redirect URL")
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -1119,7 +1119,7 @@ func consoleAPITokenDeleteHandler(dbc *dbConn, clientCredAEADs []cipher.AEAD, kc
 		// Use StatusSeeOther (303) here to make htmx hx-delete AJAX
 		// request replace original DELETE method with GET when
 		// following the redirect.
-		redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "api-tokens")
+		redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "api-tokens")
 		if err != nil {
 			logger.Err(err).Msg("api-tokens console: unable to create redirect URL")
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -1254,7 +1254,7 @@ func consoleCreateAPITokenHandler(dbc *dbConn, clientCredAEAD cipher.AEAD, kccm 
 				return
 			}
 
-			redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "api-tokens")
+			redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "api-tokens")
 			if err != nil {
 				logger.Err(err).Msg("consoleCreateAPITokenHandler: unable to create redirect URL")
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -1656,7 +1656,7 @@ func consoleCreateDomainHandler(dbc *dbConn) http.HandlerFunc {
 				return
 			}
 
-			redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "domains")
+			redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "domains")
 			if err != nil {
 				logger.Err(err).Msg("consoleCreateDomainHandler: unable to create redirect URL")
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -1761,7 +1761,7 @@ func consoleCreateServiceHandler(dbc *dbConn) http.HandlerFunc {
 				return
 			}
 
-			redirectURL, err := url.JoinPath(consolePath, "org", orgIdent.name, "services")
+			redirectURL, err := url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name), "services")
 			if err != nil {
 				logger.Err(err).Msg("unable to create redirect url")
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -1970,7 +1970,7 @@ func consoleOrgSwitcherHandler(dbc *dbConn) http.HandlerFunc {
 				return
 			}
 
-			orgURL, err = url.JoinPath(consolePath, "org", orgIdent.name)
+			orgURL, err = url.JoinPath(consolePath, "org", url.PathEscape(orgIdent.name))
 			if err != nil {
 				logger.Err(err).Msg("unable to create URL for switching org")
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -5718,7 +5718,7 @@ var errKeycloakClientMaybeCreated = errors.New("keycloak client may have been cr
 func (kccm *keycloakClientManager) createClientCred(ctx context.Context, clientID string) (string, string, string, error) {
 	ckBody := newKeycloakClientReq(clientID, []string{clientScopeName})
 
-	regURL, err := url.JoinPath(kccm.baseURL.String(), "realms", kccm.realm, "clients-registrations/default")
+	regURL, err := url.JoinPath(kccm.baseURL.String(), "realms", url.PathEscape(kccm.realm), "clients-registrations/default")
 	if err != nil {
 		return "", "", "", fmt.Errorf("createClientCred: unable to create client-registrations URL: %w", err)
 	}
@@ -5778,7 +5778,7 @@ func (kccm *keycloakClientManager) createClientCred(ctx context.Context, clientI
 }
 
 func (kccm *keycloakClientManager) deleteClientCred(ctx context.Context, clientID string, registrationAccessToken string) error {
-	deleteURL, err := url.JoinPath(kccm.baseURL.String(), "realms", kccm.realm, "clients-registrations/default", clientID)
+	deleteURL, err := url.JoinPath(kccm.baseURL.String(), "realms", url.PathEscape(kccm.realm), "clients-registrations/default", url.PathEscape(clientID))
 	if err != nil {
 		return fmt.Errorf("deleteClientCred: unable to create DELETE URL: %w", err)
 	}
