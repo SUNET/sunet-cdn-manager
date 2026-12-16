@@ -420,6 +420,14 @@ func setupACME(logger zerolog.Logger, conf config.Config) *tls.Config {
 		}
 	}
 
+	// CertMagic logs through zap, route it to our logger so the output
+	// matches the rest of the application. Both the config and the ACME
+	// issuer have their own logger. Must be set before certmagic.TLS()
+	// since that creates the copies that start background maintenance.
+	zapLogger := newZapLogger(logger)
+	certmagic.Default.Logger = zapLogger
+	certmagic.DefaultACME.Logger = zapLogger
+
 	tlsConfig, err := certmagic.TLS(conf.CertMagic.Domains)
 	if err != nil {
 		logger.Fatal().
