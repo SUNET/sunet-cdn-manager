@@ -366,7 +366,7 @@ func tokenCurlCommand(tokenURL *url.URL) string {
 }
 
 func apiSampleCurlCommand(serverURL *url.URL, orgName string) string {
-	apiURL := serverURL.JoinPath("api/v1/orgs", orgName, "client-credentials")
+	apiURL := serverURL.JoinPath("api/v1/orgs", url.PathEscape(orgName), "client-credentials")
 	return fmt.Sprintf(`curl -X GET %s \
   -H 'Authorization: Bearer YOUR_ACCESS_TOKEN'`, apiURL.String())
 }

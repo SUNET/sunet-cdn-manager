@@ -3146,7 +3146,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	}
 
 	// Create role that we can assign to the admin client that grants it permissions to do client creation
-	rolesURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "roles")
+	rolesURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "roles")
 	if err != nil {
 		return "", "", err
 	}
@@ -3173,7 +3173,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	// Location header actually points to the resource by name
 	// (roles/the-role-name), so we need
 	// to do an additional GET to find the UUID
-	getRoleURL, err := url.JoinPath(rolesURL, roleName)
+	getRoleURL, err := url.JoinPath(rolesURL, url.PathEscape(roleName))
 	if err != nil {
 		return "", "", err
 	}
@@ -3191,7 +3191,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	}
 
 	// Finding related service account UUID so we can assign "create-client" admin role to it.
-	serviceAccountURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "clients", clientAdminUUID, "service-account-user")
+	serviceAccountURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "clients", url.PathEscape(clientAdminUUID), "service-account-user")
 	if err != nil {
 		return "", "", err
 	}
@@ -3209,7 +3209,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	}
 
 	// Finding realm-management client UUID, needed to find create-client role UUID
-	clientsURLString, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "clients")
+	clientsURLString, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "clients")
 	if err != nil {
 		return "", "", err
 	}
@@ -3241,7 +3241,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	t.Log(kcClientsInfo)
 
 	// Finding UUID for realm-management create-client role
-	manageClientsRoleURL, err := url.JoinPath(clientsURL.String(), kcClientsInfo[0].ID, "roles/create-client")
+	manageClientsRoleURL, err := url.JoinPath(clientsURL.String(), url.PathEscape(kcClientsInfo[0].ID), "roles/create-client")
 	if err != nil {
 		return "", "", err
 	}
@@ -3264,7 +3264,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	// sunet-cdn-manager-admin-role role. For some reason the roles/
 	// endpoint allows us to use the name of the role rather than the UUID
 	// id (which instead uses role-by-id/)
-	compositeRoleURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "roles", roleName, "composites")
+	compositeRoleURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "roles", url.PathEscape(roleName), "composites")
 	if err != nil {
 		return "", "", err
 	}
@@ -3288,7 +3288,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	}
 
 	// Apply realm role to sunet-cdn-manager client service account
-	serviceAccountRealmRoleMappingURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "users", adminClientServiceAccount.ID, "role-mappings/realm")
+	serviceAccountRealmRoleMappingURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "users", url.PathEscape(adminClientServiceAccount.ID), "role-mappings/realm")
 	if err != nil {
 		return "", "", err
 	}
@@ -3316,7 +3316,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	// Create a client-scope with an audience mapper that assigns our
 	// expected custom audience value. This client-scope will then be
 	// assigned to the API token clients we create.
-	clientScopesURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "client-scopes")
+	clientScopesURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "client-scopes")
 	if err != nil {
 		return "", "", err
 	}
@@ -3362,7 +3362,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	// Find UUID for client registration policy that allows assigning our
 	// custom client-scope that includes the audience mapper for new
 	// clients at registration
-	clientRegistrationPolicyURL, err := url.JoinPath(baseURL.String(), "admin/realms", realm, "components")
+	clientRegistrationPolicyURL, err := url.JoinPath(baseURL.String(), "admin/realms", url.PathEscape(realm), "components")
 	if err != nil {
 		return "", "", err
 	}
@@ -3405,7 +3405,7 @@ func setupKeycloak(t *testing.T, baseURL *url.URL, user string, password string,
 	modifiedKCComponentScopePolicy.Config["allowed-client-scopes"] = append(modifiedKCComponentScopePolicy.Config["allowed-client-scopes"], allowedClientScope)
 
 	// https://keycloak.sunet-cdn.localhost:8443/admin/realms/sunet-cdn-manager/components/f28de905-7104-4189-9be4-88ca2aa9e6b1
-	clientRegistrationScopePolicyUpdateURL, err := url.JoinPath(clientRegistrationPolicyURL, modifiedKCComponentScopePolicy.ID)
+	clientRegistrationScopePolicyUpdateURL, err := url.JoinPath(clientRegistrationPolicyURL, url.PathEscape(modifiedKCComponentScopePolicy.ID))
 	if err != nil {
 		return "", "", err
 	}
