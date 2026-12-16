@@ -13,6 +13,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const encryptedSessionCookiesFlag = "encrypted-session-cookies"
+
 // initCmd represents the init command
 var initCmd = &cobra.Command{
 	Use:   "init",
@@ -30,7 +32,7 @@ is present as well as creating an initial admin user and role for managing the c
 			return err
 		}
 
-		encryptedSessionCookies, err := cmd.Flags().GetBool("encrypted-session-cookies")
+		encryptedSessionCookies, err := cmd.Flags().GetBool(encryptedSessionCookiesFlag)
 		if err != nil {
 			return err
 		}
@@ -55,13 +57,17 @@ is present as well as creating an initial admin user and role for managing the c
 		u, err := server.Init(cdnLogger, pgConfig, encryptedSessionCookies, passwordText)
 		if err != nil {
 			if errors.Is(err, cdnerrors.ErrDatabaseInitialized) {
-				fmt.Println("database is already initialized, nothing to do")
+				cdnLogger.Info().Msg("database is already initialized, nothing to do")
 				return nil
 			}
 			return err
 		}
 
-		fmt.Printf("database is initialized using password from file '%s'\nuser: '%s'\nencrypted session cookies: %t\n", initPasswordFile, u.Name(), encryptedSessionCookies)
+		cdnLogger.Info().
+			Str("password-file", initPasswordFile).
+			Str("user", u.Name()).
+			Bool(encryptedSessionCookiesFlag, encryptedSessionCookies).
+			Msg("database is initialized")
 
 		return nil
 	},
@@ -78,6 +84,6 @@ func init() {
 
 	// Cobra supports local flags which will only run when this command
 	// is called directly, e.g.:
-	initCmd.Flags().BoolP("encrypted-session-cookies", "e", true, "if the initial session cookie key also includes encryption")
+	initCmd.Flags().BoolP(encryptedSessionCookiesFlag, "e", true, "if the initial session cookie key also includes encryption")
 	initCmd.Flags().String("init-password-file", "", "file containing initial password used for admin user, trailing newlines are stripped")
 }
