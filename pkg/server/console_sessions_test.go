@@ -1619,6 +1619,9 @@ func TestOIDCStartKeepsReturnTo(t *testing.T) {
 	if location.Host != "idp.example" {
 		t.Fatalf("not redirected to the identity provider: %s", location)
 	}
+	if location.Query().Get("prompt") != "login" {
+		t.Fatalf("the redirect does not ask keycloak to skip its own session: %s", location)
+	}
 
 	pre, err := preLogin.read(testRequest(t, http.MethodGet, "/", findCookie(t, rec.Result().Cookies(), preLoginCookieName)))
 	if err != nil {
