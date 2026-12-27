@@ -3062,10 +3062,16 @@ func logoutHandler(dbc *dbConn, store *consolesession.Store) http.HandlerFunc {
 		clearCookie(w, sessionCookieName)
 		clearCookie(w, preLoginCookieName)
 
-		// Clear cached console pages. Never send "cookies" here: it
-		// clears every cookie of the registrable domain (e.g. all of
+		// Clear cached console pages. "storage" covers page copies htmx
+		// kept in localStorage before its history cache was turned off:
+		// htmx only deletes them on a boosted link or the browser's back
+		// and forward buttons, and the logout form is a plain POST that
+		// htmx does not handle, so logging out right after a full page
+		// load would otherwise leave them behind. Like "cache" it only
+		// affects our own origin. Never send "cookies" here: it clears
+		// every cookie of the registrable domain (e.g. all of
 		// sunet.se), not just ours.
-		w.Header().Set("Clear-Site-Data", `"cache"`)
+		w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 
 		// User is logged out; send them to the console (which will
 		// redirect them through the auth flow if they hit a protected

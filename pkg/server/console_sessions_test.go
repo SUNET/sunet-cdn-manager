@@ -1277,9 +1277,10 @@ func TestConsoleLogout(t *testing.T) {
 		t.Fatalf("logout: got %d to %q, want 303 to %s", res.status, res.location, consolePath)
 	}
 
-	// Clear cached pages, but never every cookie of the registrable domain
-	if got := res.header.Values("Clear-Site-Data"); len(got) != 1 || got[0] != `"cache"` {
-		t.Fatalf(`logout must send exactly Clear-Site-Data: "cache", got %q`, got)
+	// Clear cached pages and htmx's saved copies in localStorage, but
+	// never every cookie of the registrable domain
+	if got := res.header.Values("Clear-Site-Data"); len(got) != 1 || got[0] != `"cache", "storage"` {
+		t.Fatalf(`logout must send exactly Clear-Site-Data: "cache", "storage", got %q`, got)
 	}
 
 	for _, name := range []string{sessionCookieName, preLoginCookieName} {

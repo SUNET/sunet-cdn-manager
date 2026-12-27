@@ -109,6 +109,21 @@ templ commonHead() {
 templ consoleHeadComponent(title string) {
 	<head>
 		@commonHead()
+		// historyCacheSize 0: htmx otherwise saves the HTML of the last
+		// pages in localStorage for the browser's back and forward
+		// buttons, ignoring Cache-Control: no-store. Those copies outlive
+		// the login session and include whatever the pages showed, such
+		// as a new API token's secret. With the cache at 0 htmx also
+		// deletes copies an earlier version left behind on the next
+		// navigation.
+		//
+		// refreshOnHistoryMiss: with nothing cached, the browser's back
+		// and forward buttons would make htmx refetch the page with an
+		// XHR that ignores HX-Redirect, so an ended session showed
+		// redirectToLoginPage's plain text body instead of the login
+		// page. A full reload goes through the normal session check
+		// instead.
+		<meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":true}'/>
 		// Enable htmx
 		<script src="/js/dist/htmx/2.0.4/htmx.min.js"></script>
 		// Enable _hyperscript
@@ -1172,12 +1187,7 @@ templ CreateServiceVersionContent(serviceName string, serviceID pgtype.UUID, org
 			}
 		</article>
 	}
-	// hx-history="false" keeps htmx from caching this page's DOM in its
-	// history snapshot: CodeMirror hides the textareas and mounts its own
-	// editor DOM at runtime, so a restored snapshot would show stale or
-	// broken editors. Back/forward re-requests the page from the server so
-	// the editors are rebuilt from fresh markup.
-	<form method="post" action={ templ.URL(fmt.Sprintf("/console/org/%s/create/service/version/%s", orgName, serviceID.String())) } hx-disabled-elt="find button[type='submit']" hx-boost="false" hx-history="false">
+	<form method="post" action={ templ.URL(fmt.Sprintf("/console/org/%s/create/service/version/%s", orgName, serviceID.String())) } hx-disabled-elt="find button[type='submit']" hx-boost="false">
 		<article>
 			<fieldset>
 				<legend>Domains</legend>

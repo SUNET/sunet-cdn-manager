@@ -80,9 +80,6 @@ func TestCreateServiceVersionContentCloneRender(t *testing.T) {
 		`value="10.0.2.1"`,
 		// data-group-index used by the renumbering hyperscript.
 		`data-group-index="0"`,
-		// Keeps htmx from restoring a stale CodeMirror-mutated DOM
-		// snapshot on back/forward navigation.
-		`hx-history="false"`,
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(html, want) {
