@@ -3134,7 +3134,15 @@ func keycloakOIDCHandler(preLogin *preLoginCookies, oauth2Config oauth2.Config) 
 			return
 		}
 
-		http.Redirect(w, r, oauth2Config.AuthCodeURL(ocd.State, oidc.Nonce(ocd.Nonce), oauth2.S256ChallengeOption(ocd.PKCEVerifier)), http.StatusFound)
+		// prompt=login makes keycloak ignore any session it already has
+		// in this browser and send the user on to their identity
+		// provider again. Logout only ends our own session, so without
+		// it the next person on a shared computer would get straight
+		// back in through the previous user's keycloak session. Whether
+		// the identity provider then asks for a password is up to it.
+		promptLogin := oauth2.SetAuthURLParam("prompt", "login")
+
+		http.Redirect(w, r, oauth2Config.AuthCodeURL(ocd.State, oidc.Nonce(ocd.Nonce), oauth2.S256ChallengeOption(ocd.PKCEVerifier), promptLogin), http.StatusFound)
 	}
 }
 
