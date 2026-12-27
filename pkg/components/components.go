@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -37,6 +38,9 @@ const (
 	LoginPageFailed
 	LoginPageRateLimited
 	LoginPageBusy
+	// LoginPageInterrupted: a superuser ended all sessions of the user
+	// while the login was under way
+	LoginPageInterrupted
 )
 
 type DomainFormFields struct {
@@ -209,6 +213,31 @@ type PasswordResetFormErrors struct {
 type PasswordResetFormData struct {
 	PasswordResetFormFields
 	Errors PasswordResetFormErrors
+}
+
+// UserSessionsData is the content of the sessions page of a user.
+type UserSessionsData struct {
+	Sessions []UserSessionRow
+	// CurrentSessionID is the session of the superuser viewing the page,
+	// marked so they know that ending it logs them out
+	CurrentSessionID string
+	FlashMessages    []string
+	ErrorMessage     string
+}
+
+// HasCurrent reports whether the viewer's own session is listed, so ending
+// all sessions would log them out.
+func (d UserSessionsData) HasCurrent() bool {
+	return slices.ContainsFunc(d.Sessions, func(r UserSessionRow) bool {
+		return r.ID == d.CurrentSessionID
+	})
+}
+
+// UserSessionRow is one console session, times already formatted.
+type UserSessionRow struct {
+	ID          string
+	TimeCreated string
+	LastSeen    string
 }
 
 type selectInputOption struct {

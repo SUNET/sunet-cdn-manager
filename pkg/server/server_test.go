@@ -827,7 +827,7 @@ func prepareServer(t *testing.T, tsi testServerInput) (*httptest.Server, *pgxpoo
 
 	ts.Config.Handler = router
 
-	err = setupHumaAPI(router, dbc, tsi.argon2Slots, tsi.loginLimiter, loginCache, tsi.vclValidator, confTemplates, tsi.kcClientManager, tsi.jwkCache, tsi.jwtIssuer, tsi.oiConf, clientCredAEADs, serverURL)
+	err = setupHumaAPI(router, dbc, sessionStore, tsi.argon2Slots, tsi.loginLimiter, loginCache, tsi.vclValidator, confTemplates, tsi.kcClientManager, tsi.jwkCache, tsi.jwtIssuer, tsi.oiConf, clientCredAEADs, serverURL)
 	if err != nil {
 		if dbPoolCreated {
 			tsi.dbPool.Close()

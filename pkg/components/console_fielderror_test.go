@@ -106,14 +106,14 @@ func TestFormFieldErrorsAreAccessible(t *testing.T) {
 		{
 			name: "edit user with password reset",
 			withErrs: EditUserContent(UserFormData{Errors: UserFormErrors{DisplayName: "e-display", Role: "e-role", Org: "e-org"}}, nil, nil, cdntypes.LocalAuthProvider, "user-id",
-				PasswordResetFormData{Errors: PasswordResetFormErrors{Password: "e-password", ConfirmPassword: "e-confirm"}}),
-			withoutErr: EditUserContent(UserFormData{}, nil, nil, cdntypes.LocalAuthProvider, "user-id", PasswordResetFormData{}),
+				PasswordResetFormData{Errors: PasswordResetFormErrors{Password: "e-password", ConfirmPassword: "e-confirm"}}, nil),
+			withoutErr: EditUserContent(UserFormData{}, nil, nil, cdntypes.LocalAuthProvider, "user-id", PasswordResetFormData{}, nil),
 			want:       map[string]string{"display_name": "e-display", "role": "e-role", "orgs": "e-org", "password": "e-password", "confirm-password": "e-confirm"},
 		},
 		{
 			name:       "edit externally managed user",
-			withErrs:   EditUserContent(UserFormData{Errors: UserFormErrors{DisplayName: "e-display"}}, nil, nil, "keycloak", "user-id", PasswordResetFormData{}),
-			withoutErr: EditUserContent(UserFormData{}, nil, nil, "keycloak", "user-id", PasswordResetFormData{}),
+			withErrs:   EditUserContent(UserFormData{Errors: UserFormErrors{DisplayName: "e-display"}}, nil, nil, "keycloak", "user-id", PasswordResetFormData{}, nil),
+			withoutErr: EditUserContent(UserFormData{}, nil, nil, "keycloak", "user-id", PasswordResetFormData{}, nil),
 			want:       map[string]string{"display_name": "e-display"},
 		},
 	}

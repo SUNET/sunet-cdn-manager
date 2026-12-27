@@ -508,6 +508,39 @@ func destroyRequestSession(ctx context.Context, r *http.Request, store *consoles
 	}
 }
 
+// revocationEpoch is the epoch a login started in: the last value the
+// session_revocation_epoch sequence had handed out, i.e. the number of the
+// latest "End all sessions" for any user. See readRevocationEpoch.
+type revocationEpoch int64
+
+// errSessionsEndedDuringLogin is returned by startConsoleSession when a
+// superuser ended all sessions of the user after the login had started.
+var errSessionsEndedDuringLogin = errors.New("all sessions of the user were ended while logging in")
+
+// loginInterruptedMsg answers a login refused with
+// errSessionsEndedDuringLogin.
+const loginInterruptedMsg = "Your sessions were ended while you were logging in. Please log in again."
+
+// readRevocationEpoch returns the revocation epoch of a login starting now.
+// A login reads it before it checks the password or exchanges the Keycloak
+// code, and passes it to startConsoleSession. See
+// 00025_session_revocation_epoch.sql.
+func readRevocationEpoch(ctx context.Context, dbc *dbConn) (revocationEpoch, error) {
+	// Bounded like the password lookup that follows, so a stalled
+	// database does not use up the time the login has
+	ctx, cancel := context.WithTimeout(ctx, dbc.queryTimeout)
+	defer cancel()
+
+	var m int64
+	// pg_sequence_last_value is NULL until the first nextval, and 0 is
+	// below every value the sequence hands out
+	err := dbc.dbPool.QueryRow(ctx, "SELECT COALESCE(pg_sequence_last_value('session_revocation_epoch'), 0)").Scan(&m)
+	if err != nil {
+		return 0, fmt.Errorf("unable to read session revocation epoch: %w", err)
+	}
+	return revocationEpoch(m), nil
+}
+
 // startConsoleSession logs in userID: it ends the session the browser had
 // before, creates a new one and redirects to the stored return-to path.
 // The old session is ended because the new cookie replaces its cookie, e.g.
@@ -517,9 +550,12 @@ func destroyRequestSession(ctx context.Context, r *http.Request, store *consoles
 //
 // For a local login verifiedKey is the argon2 key the password was
 // checked against; if the password changed since then the login fails with
-// cdnerrors.ErrBadPassword, as it does if the user no longer exists. Nothing
-// is written to w when an error is returned.
-func startConsoleSession(w http.ResponseWriter, r *http.Request, dbc *dbConn, store *consolesession.Store, preLogin *preLoginCookies, userID pgtype.UUID, method string, verifiedKey []byte) error {
+// cdnerrors.ErrBadPassword, as it does if the user no longer exists. epoch
+// is the login's revocation epoch from readRevocationEpoch: the login fails
+// with errSessionsEndedDuringLogin if a superuser ended all sessions of the
+// user in a later epoch. Nothing is written to w when an error is
+// returned.
+func startConsoleSession(w http.ResponseWriter, r *http.Request, dbc *dbConn, store *consolesession.Store, preLogin *preLoginCookies, userID pgtype.UUID, method string, verifiedKey []byte, epoch revocationEpoch) error {
 	logger := hlog.FromRequest(r)
 
 	dbCtx, cancel := dbc.detachedContext(r.Context())
@@ -538,23 +574,37 @@ func startConsoleSession(w http.ResponseWriter, r *http.Request, dbc *dbConn, st
 		// Lock the users row first, then the argon2 row: the same order
 		// as setLocalPassword (users FOR SHARE, then argon2) and
 		// deleteUser (DELETE of the users row, then the cascade into
-		// user_argon2keys and console_sessions). updateUser takes the
-		// users row first and then deletes the user's console_sessions
-		// rows, which cannot deadlock with a login: the login only
-		// inserts a fresh row. Taking the argon2 lock first and the
+		// user_argon2keys and console_sessions). updateUser and
+		// endUserSessions take the users row FOR UPDATE first and then
+		// delete the user's console_sessions rows, which cannot deadlock
+		// with a login: the login only inserts a fresh row. Their FOR
+		// UPDATE waits for this FOR KEY SHARE, so they also end the
+		// session this login is creating. Taking the argon2 lock first and the
 		// users lock later, which the console_sessions insert does
 		// through its foreign key, would make a login and a deleteUser
 		// wait for each other (SQLSTATE 40P01). FOR KEY SHARE is all the
 		// foreign key needs and does not conflict with the FOR SHARE of
 		// setLocalPassword. A user deleted in the meantime is answered
 		// like an unknown user.
-		var one int
-		err := tx.QueryRow(dbCtx, "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", userID).Scan(&one)
+		var revokedEpoch revocationEpoch
+		err := tx.QueryRow(dbCtx, "SELECT sessions_revoked_epoch FROM users WHERE id = $1 FOR KEY SHARE", userID).Scan(&revokedEpoch)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return cdnerrors.ErrBadPassword
 			}
 			return fmt.Errorf("unable to lock user: %w", err)
+		}
+
+		// A superuser ended all sessions of the user after this login
+		// had read its epoch, i.e. after it had started checking the
+		// password or exchanging the Keycloak code. The user may have
+		// been disabled in Keycloak just before, so the login does not
+		// get a session. An "End all" still in progress holds the users
+		// row FOR UPDATE: the lock above waited for it to commit and
+		// read the epoch it stored.
+		if revokedEpoch > epoch {
+			logger.Info().Str("target_user_id", userID.String()).Str("method", method).Msg("login refused: all sessions of the user were ended while logging in")
+			return errSessionsEndedDuringLogin
 		}
 
 		if verifiedKey != nil {
