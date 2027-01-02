@@ -541,6 +541,194 @@ func TestDeleteForUserTx(t *testing.T) {
 	}
 }
 
+func TestListForUser(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+
+	fresh := createSession(t, pool, userAID)
+	idle := createSession(t, pool, userAID)
+	createSession(t, pool, userBID)
+
+	// Past the 30 minute idle timeout but not yet swept
+	ageSession(t, pool, idle.ID, 31*time.Minute, 31*time.Minute)
+
+	sessions, err := store.ListForUser(ctx, mustUUID(t, userAID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != fresh.ID {
+		t.Fatalf("expected only the fresh session %s, got %+v", fresh.ID, sessions)
+	}
+	if sessions[0].TimeCreated.IsZero() || sessions[0].LastSeen.IsZero() {
+		t.Fatalf("expected the times to be set, got %+v", sessions[0])
+	}
+
+	// Past the 8 hour absolute timeout, while recently used
+	ageSession(t, pool, fresh.ID, 0, 9*time.Hour)
+
+	sessions, err = store.ListForUser(ctx, mustUUID(t, userAID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessions == nil || len(sessions) != 0 {
+		t.Fatalf("expected an empty non-nil list, got %#v", sessions)
+	}
+}
+
+func TestCountByUser(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+
+	createSession(t, pool, userAID)
+	createSession(t, pool, userAID)
+	idle := createSession(t, pool, userAID)
+	ageSession(t, pool, idle.ID, 31*time.Minute, 31*time.Minute)
+
+	counts, err := store.CountByUser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := counts[mustUUID(t, userAID)]; got != 2 {
+		t.Fatalf("user A: %d valid sessions, want 2", got)
+	}
+	if got, ok := counts[mustUUID(t, userBID)]; ok {
+		t.Fatalf("user B has no sessions but got a count of %d", got)
+	}
+}
+
+func TestDeleteOneForUser(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+
+	a := createSession(t, pool, userAID)
+
+	err := store.DeleteOneForUser(ctx, mustUUID(t, userBID), a.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleting another user's session: expected ErrNotFound, got %v", err)
+	}
+	if !sessionExists(t, pool, a.ID) {
+		t.Fatal("a session was deleted through another user")
+	}
+
+	if err := store.DeleteOneForUser(ctx, mustUUID(t, userAID), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if sessionExists(t, pool, a.ID) {
+		t.Fatal("the session still exists")
+	}
+
+	err = store.DeleteOneForUser(ctx, mustUUID(t, userAID), a.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleting it again: expected ErrNotFound, got %v", err)
+	}
+}
+
+// A session past a timeout but not yet swept is not listed, so ending it
+// reports that it was not there, while the row still goes.
+func TestDeleteExpiredForUser(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+
+	idle := createSession(t, pool, userAID)
+	ageSession(t, pool, idle.ID, 31*time.Minute, 31*time.Minute)
+
+	err := store.DeleteOneForUser(ctx, mustUUID(t, userAID), idle.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ending an expired session: expected ErrNotFound, got %v", err)
+	}
+	if sessionExists(t, pool, idle.ID) {
+		t.Fatal("the expired session row was left")
+	}
+
+	createSession(t, pool, userAID)
+	expired := createSession(t, pool, userAID)
+	ageSession(t, pool, expired.ID, 0, 9*time.Hour)
+
+	n, err := deleteForUser(t, store, pool, userAID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("counted %d ended sessions, want only the 1 valid one", n)
+	}
+	if sessionExists(t, pool, expired.ID) {
+		t.Fatal("the expired session row was left")
+	}
+}
+
+// TestDeleteForUserCountsAtStatementTime checks that a session that expires
+// while the caller's transaction waits, e.g. for the users row lock, is not
+// counted as ended: now() is fixed when the transaction starts.
+func TestDeleteForUserCountsAtStatementTime(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+
+	s := createSession(t, pool, userAID)
+	// One second before the 30 minute idle timeout
+	ageSession(t, pool, s.ID, 30*time.Minute-time.Second, 30*time.Minute-time.Second)
+
+	var n int64
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// The transaction starts, then waits past the timeout
+		if _, err := tx.Exec(ctx, "SELECT now()"); err != nil {
+			return err
+		}
+		time.Sleep(2 * time.Second)
+		var err error
+		n, err = store.DeleteForUser(ctx, tx, mustUUID(t, userAID))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("counted %d sessions as ended, but the only one expired before the delete", n)
+	}
+	if sessionExists(t, pool, s.ID) {
+		t.Fatal("the expired session row was left")
+	}
+}
+
+// deleteForUser runs DeleteForUser in a transaction of its own.
+func deleteForUser(t *testing.T, store *Store, pool *pgxpool.Pool, userID string) (int64, error) {
+	t.Helper()
+	ctx := context.Background()
+	var n int64
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var err error
+		n, err = store.DeleteForUser(ctx, tx, mustUUID(t, userID))
+		return err
+	})
+	return n, err
+}
+
+func TestDeleteForUser(t *testing.T) {
+	store, pool := newTestStore(t)
+
+	createSession(t, pool, userAID)
+	createSession(t, pool, userAID)
+	b := createSession(t, pool, userBID)
+
+	n, err := deleteForUser(t, store, pool, userAID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted %d sessions, want 2", n)
+	}
+	if !sessionExists(t, pool, b.ID) {
+		t.Fatal("another user's session was deleted")
+	}
+
+	n, err = deleteForUser(t, store, pool, userAID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("second call deleted %d sessions, want 0", n)
+	}
+}
+
 func TestSelectedOrg(t *testing.T) {
 	store, pool := newTestStore(t)
 	ctx := context.Background()

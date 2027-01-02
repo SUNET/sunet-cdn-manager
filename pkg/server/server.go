@@ -102,6 +102,14 @@ var flashMessageKeys = struct {
 	users:      "users",
 }
 
+// userEditFlashCategory is the flash category of the edit page of userID.
+// The user id is part of the category, so a confirmation for one user's
+// page is not taken by another user's page loaded in between, e.g. in
+// another tab.
+func userEditFlashCategory(userID pgtype.UUID) consolesession.FlashCategory {
+	return consolesession.FlashCategory("user_edit:" + userID.String())
+}
+
 const (
 	// https://www.postgresql.org/docs/current/errcodes-appendix.html
 	// unique_violation: 23505
@@ -2988,13 +2996,23 @@ func loginHandler(dbc *dbConn, a2Slots *argon2Slots, loginLimiter *loginRateLimi
 				return
 			}
 
+			// Read before the password check: an "End all sessions"
+			// for the user from here on refuses this login in
+			// startConsoleSession.
+			epoch, err := readRevocationEpoch(ctx, dbc)
+			if err != nil {
+				logger.Err(err).Msg("login: unable to read session revocation epoch")
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				return
+			}
+
 			ad, verifiedKey, err := verifyLocalUserPassword(ctx, logger, dbc, a2Slots, loginLimiter, loginCache, ipKey, formData.Username, formData.Password)
 			if err == nil {
 				addUserToRequestLog(logger, ad)
 				// Fails with cdnerrors.ErrBadPassword, answered below
 				// like a wrong password, if the password was changed
 				// since it was verified above.
-				err = startConsoleSession(w, r, dbc, store, preLogin, *ad.UserID, loginMethodLocal, verifiedKey)
+				err = startConsoleSession(w, r, dbc, store, preLogin, *ad.UserID, loginMethodLocal, verifiedKey, epoch)
 			}
 			if err != nil {
 				rateLimitedErr, isRateLimited := errors.AsType[*cdnerrors.LoginRateLimitedError](err)
@@ -3004,6 +3022,13 @@ func loginHandler(dbc *dbConn, a2Slots *argon2Slots, loginLimiter *loginRateLimi
 					err := renderLoginPage(w, r, components.LoginPageFailed)
 					if err != nil {
 						logger.Err(err).Msg("unable to render login page for failed login")
+					}
+				case errors.Is(err, errSessionsEndedDuringLogin):
+					w.Header().Set(headerContentType, contentTypeHTML)
+					w.WriteHeader(http.StatusForbidden)
+					err := renderLoginPage(w, r, components.LoginPageInterrupted)
+					if err != nil {
+						logger.Err(err).Msg("unable to render login page for interrupted login")
 					}
 				case isRateLimited:
 					// Set Content-Type ourselves since it can not be
@@ -3176,6 +3201,18 @@ func oauth2CallbackHandler(oauth2HTTPClient *http.Client, preLogin *preLoginCook
 			return
 		}
 
+		// Read before the code exchange, while the user is not yet
+		// known: a superuser who disables the user in Keycloak and then
+		// ends all their sessions also stops a login whose exchange
+		// succeeded just before the disable, however long it stalls
+		// until startConsoleSession.
+		epoch, err := readRevocationEpoch(ctx, dbc)
+		if err != nil {
+			logger.Err(err).Msg("unable to read session revocation epoch")
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+
 		oauth2Ctx := context.WithValue(ctx, oauth2.HTTPClient, oauth2HTTPClient)
 
 		oauth2Token, err := oauth2Config.Exchange(oauth2Ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(ocd.PKCEVerifier))
@@ -3270,7 +3307,11 @@ func oauth2CallbackHandler(oauth2HTTPClient *http.Client, preLogin *preLoginCook
 
 		// startConsoleSession also clears the pre-login cookie: the OIDC
 		// state, nonce and PKCE verifier in it belong to this login only.
-		err = startConsoleSession(w, r, dbc, store, preLogin, *ad.UserID, loginMethodKeycloak, nil)
+		err = startConsoleSession(w, r, dbc, store, preLogin, *ad.UserID, loginMethodKeycloak, nil, epoch)
+		if errors.Is(err, errSessionsEndedDuringLogin) {
+			http.Error(w, loginInterruptedMsg, http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			logger.Err(err).Msg("oauth2CallbackHandler: unable to start console session")
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -9857,6 +9898,9 @@ func newChiRouter(conf config.Config, logger zerolog.Logger, dbc *dbConn, a2Slot
 		r.Get("/superuser/users/{userID}/edit", consoleEditUserHandler(dbc))
 		r.Post("/superuser/users/{userID}/edit", consoleEditUserHandler(dbc))
 		r.Post("/superuser/users/{userID}/reset-password", consoleUserResetPasswordHandler(dbc, a2Slots, loginLimiter, loginCache))
+		r.Get("/superuser/users/{userID}/sessions", consoleUserSessionsHandler(dbc))
+		r.Delete("/superuser/users/{userID}/sessions", consoleUserSessionsDeleteHandler(dbc))
+		r.Delete("/superuser/users/{userID}/sessions/{sessionID}", consoleUserSessionDeleteHandler(dbc))
 	})
 
 	oauth2HTTPClient := &http.Client{
@@ -10074,8 +10118,12 @@ func newAPIAuthMiddleware(api huma.API, dbc *dbConn, a2Slots *argon2Slots, login
 
 const (
 	v1User                  = "/v1/users/{userID}"
+	v1UserSessions          = "/v1/users/{userID}/sessions"
+	v1UserSession           = "/v1/users/{userID}/sessions/{sessionID}"
 	userNotFound            = "user not found"
+	sessionNotFound         = "session not found"
 	invalidUserIDFormat     = "invalid user ID format"
+	invalidSessionIDFormat  = "invalid session ID format"
 	notAllowedToAddResource = "not allowed to add resource"
 )
 
@@ -10123,7 +10171,7 @@ func (kccm *keycloakClientManager) waitCleanups() {
 	kccm.cleanups.Wait()
 }
 
-func setupHumaAPI(router chi.Router, dbc *dbConn, a2Slots *argon2Slots, loginLimiter *loginRateLimiter, loginCache *lru.Cache[string, struct{}], vclValidator *vclValidatorClient, confTemplates configTemplates, kcClientManager *keycloakClientManager, jwkCache *jwk.Cache, jwtIssuer string, oiConf openidConfig, clientCredAEADs []cipher.AEAD, serverURL *url.URL) error {
+func setupHumaAPI(router chi.Router, dbc *dbConn, sessionStore *consolesession.Store, a2Slots *argon2Slots, loginLimiter *loginRateLimiter, loginCache *lru.Cache[string, struct{}], vclValidator *vclValidatorClient, confTemplates configTemplates, kcClientManager *keycloakClientManager, jwkCache *jwk.Cache, jwtIssuer string, oiConf openidConfig, clientCredAEADs []cipher.AEAD, serverURL *url.URL) error {
 	apiURL := serverURL.JoinPath("api")
 
 	// Use the last available encryption password for encrypting new values
@@ -10385,6 +10433,115 @@ func setupHumaAPI(router chi.Router, dbc *dbConn, a2Slots *argon2Slots, loginLim
 					return nil, huma.Error404NotFound(userNotFound)
 				default:
 					logger.Err(err).Msg("unable to delete user")
+					return nil, apiError(err)
+				}
+			}
+
+			return nil, nil
+		})
+
+		type userSessionsOutput struct {
+			Body []userSession
+		}
+
+		huma.Get(api, v1UserSessions, func(ctx context.Context, input *struct {
+			UserID string `path:"userID" example:"00000006-0000-0000-0000-000000000001" doc:"User ID (UUID)"`
+		},
+		) (*userSessionsOutput, error) {
+			logger := zlog.Ctx(ctx)
+
+			ad, ok := ctx.Value(authDataKey{}).(cdntypes.AuthData)
+			if !ok {
+				return nil, errors.New("unable to read auth data from user sessions GET handler")
+			}
+
+			var userID pgtype.UUID
+			if err := userID.Scan(input.UserID); err != nil {
+				return nil, huma.Error422UnprocessableEntity(invalidUserIDFormat)
+			}
+
+			sessions, err := selectUserSessions(ctx, dbc, sessionStore, ad, userID)
+			if err != nil {
+				switch {
+				case errors.Is(err, cdnerrors.ErrForbidden):
+					return nil, huma.Error403Forbidden(api403String)
+				case errors.Is(err, cdnerrors.ErrNotFound):
+					return nil, huma.Error404NotFound(userNotFound)
+				default:
+					logger.Err(err).Msg("unable to list user sessions")
+					return nil, apiError(err)
+				}
+			}
+
+			return &userSessionsOutput{Body: sessions}, nil
+		})
+
+		huma.Delete(api, v1UserSessions, func(ctx context.Context, input *struct {
+			UserID string `path:"userID" example:"00000006-0000-0000-0000-000000000001" doc:"User ID (UUID)"`
+		},
+		) (*struct{}, error) {
+			logger := zlog.Ctx(ctx)
+
+			ad, ok := ctx.Value(authDataKey{}).(cdntypes.AuthData)
+			if !ok {
+				return nil, errors.New("unable to read auth data from user sessions DELETE handler")
+			}
+
+			var userID pgtype.UUID
+			if err := userID.Scan(input.UserID); err != nil {
+				return nil, huma.Error422UnprocessableEntity(invalidUserIDFormat)
+			}
+
+			// A user without sessions is answered like one with
+			// sessions: either way none are left afterwards
+			_, err := endUserSessions(ctx, logger, dbc, sessionStore, ad, userID)
+			if err != nil {
+				switch {
+				case errors.Is(err, cdnerrors.ErrForbidden):
+					return nil, huma.Error403Forbidden(api403String)
+				case errors.Is(err, cdnerrors.ErrNotFound):
+					return nil, huma.Error404NotFound(userNotFound)
+				default:
+					logger.Err(err).Msg("unable to end user sessions")
+					return nil, apiError(err)
+				}
+			}
+
+			return nil, nil
+		})
+
+		huma.Delete(api, v1UserSession, func(ctx context.Context, input *struct {
+			UserID    string `path:"userID" example:"00000006-0000-0000-0000-000000000001" doc:"User ID (UUID)"`
+			SessionID string `path:"sessionID" example:"62dc0fd9-843b-45d1-8b77-6d3f3d3363f2" doc:"Session ID (UUID)"`
+		},
+		) (*struct{}, error) {
+			logger := zlog.Ctx(ctx)
+
+			ad, ok := ctx.Value(authDataKey{}).(cdntypes.AuthData)
+			if !ok {
+				return nil, errors.New("unable to read auth data from user session DELETE handler")
+			}
+
+			var userID pgtype.UUID
+			if err := userID.Scan(input.UserID); err != nil {
+				return nil, huma.Error422UnprocessableEntity(invalidUserIDFormat)
+			}
+			var sessionID pgtype.UUID
+			if err := sessionID.Scan(input.SessionID); err != nil {
+				return nil, huma.Error422UnprocessableEntity(invalidSessionIDFormat)
+			}
+
+			err := endUserSession(ctx, logger, dbc, sessionStore, ad, userID, sessionID)
+			if err != nil {
+				switch {
+				case errors.Is(err, cdnerrors.ErrForbidden):
+					return nil, huma.Error403Forbidden(api403String)
+				case errors.Is(err, cdnerrors.ErrNotFound):
+					// The user or the session: telling which is
+					// not needed to act on the answer
+					return nil, huma.Error404NotFound(sessionNotFound)
+				default:
+					logger.Err(err).Msg("unable to end user session")
 					return nil, apiError(err)
 				}
 			}
@@ -12868,7 +13025,7 @@ func Run(debug bool, localViper *viper.Viper, logger zerolog.Logger, devMode boo
 
 	router := newChiRouter(conf, logger, dbc, a2Slots, loginLimiter, loginCache, sessionStore, preLogin, provider, vclValidator, confTemplates, devMode, clientCredAEADs, kcClientManager, parsedTokenURL, serverURL)
 
-	err = setupHumaAPI(router, dbc, a2Slots, loginLimiter, loginCache, vclValidator, confTemplates, kcClientManager, jwkCache, conf.OIDC.Issuer, oiConf, clientCredAEADs, serverURL)
+	err = setupHumaAPI(router, dbc, sessionStore, a2Slots, loginLimiter, loginCache, vclValidator, confTemplates, kcClientManager, jwkCache, conf.OIDC.Issuer, oiConf, clientCredAEADs, serverURL)
 	if err != nil {
 		return fmt.Errorf("unable to setup Huma API: %w", err)
 	}
@@ -15076,7 +15233,14 @@ func consoleUsersHandler(dbc *dbConn) http.HandlerFunc {
 			return
 		}
 
-		err = renderConsolePage(ctx, dbc, w, r, ad, consoleUsersTitle, sh.selectedOrgName, components.UsersContent(users, flashMessageStrings, ""))
+		sessionCounts, err := userSessionCounts(ctx, sh.store)
+		if err != nil {
+			logger.Err(err).Msg("users console: counting sessions failed")
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+
+		err = renderConsolePage(ctx, dbc, w, r, ad, consoleUsersTitle, sh.selectedOrgName, components.UsersContent(users, sessionCounts, flashMessageStrings, ""))
 		if err != nil {
 			logger.Err(err).Msg(consoleUsersRenderErr)
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -15123,7 +15287,13 @@ func consoleUserDeleteHandler(dbc *dbConn) http.HandlerFunc {
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
-			renderErr := renderConsolePage(ctx, dbc, w, r, ad, consoleUsersTitle, sh.selectedOrgName, components.UsersContent(users, nil, errorMessage))
+			sessionCounts, countErr := userSessionCounts(ctx, sh.store)
+			if countErr != nil {
+				logger.Err(countErr).Msg("users console: unable to count sessions for re-render")
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				return
+			}
+			renderErr := renderConsolePage(ctx, dbc, w, r, ad, consoleUsersTitle, sh.selectedOrgName, components.UsersContent(users, sessionCounts, nil, errorMessage))
 			if renderErr != nil {
 				logger.Err(renderErr).Msg(consoleUsersRenderErr)
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -15304,7 +15474,9 @@ func consoleEditUserHandler(dbc *dbConn) http.HandlerFunc {
 
 		errorTitle := fmt.Sprintf(consoleEditUserTitleFmt, userID.String())
 
-		renderEditForm := func(displayName string, formData components.UserFormData, authProvider string, passwordResetData components.PasswordResetFormData) {
+		// flashes is nil except for the GET: a re-rendered form keeps
+		// queued messages for the page the user lands on next
+		renderEditForm := func(displayName string, formData components.UserFormData, authProvider string, passwordResetData components.PasswordResetFormData, flashes []string) {
 			title := fmt.Sprintf(consoleEditUserTitleFmt, displayName)
 			roles, rolesErr := selectRoles(ctx, dbc)
 			if rolesErr != nil {
@@ -15318,7 +15490,7 @@ func consoleEditUserHandler(dbc *dbConn) http.HandlerFunc {
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
-			err := renderConsolePage(ctx, dbc, w, r, ad, title, sh.selectedOrgName, components.EditUserContent(formData, roles, orgs, authProvider, userID.String(), passwordResetData), displayName)
+			err := renderConsolePage(ctx, dbc, w, r, ad, title, sh.selectedOrgName, components.EditUserContent(formData, roles, orgs, authProvider, userID.String(), passwordResetData, flashes), displayName)
 			if err != nil {
 				logger.Err(err).Msg(consoleEditUserRenderErr)
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -15349,7 +15521,14 @@ func consoleEditUserHandler(dbc *dbConn) http.HandlerFunc {
 				Orgs:        userData.OrgNames,
 			}
 
-			renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{})
+			flashes, err := sh.popFlashes(ctx, userEditFlashCategory(userID), nil)
+			if err != nil {
+				logger.Err(err).Msg("edit user: unable to read flash messages")
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				return
+			}
+
+			renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{}, flashes)
 		case http.MethodPost:
 			// Fetch existing user to determine auth provider — needed to
 			// enforce that non-local (e.g. Keycloak) users cannot be renamed
@@ -15405,7 +15584,7 @@ func consoleEditUserHandler(dbc *dbConn) http.HandlerFunc {
 						formData.Errors.Org = consoleTooManyOrgs
 					}
 				}
-				renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{})
+				renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{}, nil)
 				return
 			}
 
@@ -15432,7 +15611,7 @@ func consoleEditUserHandler(dbc *dbConn) http.HandlerFunc {
 				default:
 					formData.Errors.ServerError = "User update failed"
 				}
-				renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{})
+				renderEditForm(userData.DisplayName, formData, userData.AuthProvider, components.PasswordResetFormData{}, nil)
 				return
 			}
 
@@ -15506,7 +15685,7 @@ func consoleUserResetPasswordHandler(dbc *dbConn, a2Slots *argon2Slots, loginLim
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
-			renderErr := renderConsolePage(ctx, dbc, w, r, ad, title, sh.selectedOrgName, components.EditUserContent(formData, roles, orgs, userData.AuthProvider, userID.String(), passwordResetData), userData.DisplayName)
+			renderErr := renderConsolePage(ctx, dbc, w, r, ad, title, sh.selectedOrgName, components.EditUserContent(formData, roles, orgs, userData.AuthProvider, userID.String(), passwordResetData, nil), userData.DisplayName)
 			if renderErr != nil {
 				logger.Err(renderErr).Msg(consoleEditUserRenderErr)
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -15612,7 +15791,7 @@ func consoleUserResetPasswordHandler(dbc *dbConn, a2Slots *argon2Slots, loginLim
 			return
 		}
 
-		err = sh.addFlash(ctx, flashMessageKeys.users, nil, fmt.Sprintf("Password for user '%s' has been reset!", userData.DisplayName))
+		err = sh.addFlash(ctx, userEditFlashCategory(userID), nil, fmt.Sprintf("Password for user '%s' has been reset!", userData.DisplayName))
 		if err != nil {
 			logger.Err(err).Msg(unableToSetFlashMessage)
 			http.Error(w, unableToSetFlashMessage, http.StatusInternalServerError)

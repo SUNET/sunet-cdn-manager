@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +26,16 @@ import (
 	"github.com/SUNET/sunet-cdn-manager/pkg/cdnerrors"
 	"github.com/SUNET/sunet-cdn-manager/pkg/cdntypes"
 	"github.com/SUNET/sunet-cdn-manager/pkg/consolesession"
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/securecookie"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/rs/zerolog"
 	"golang.org/x/oauth2"
 )
@@ -352,11 +359,21 @@ func newSessionTestEnv(t *testing.T) sessionTestEnv {
 func (env sessionTestEnv) login(t *testing.T, userID string) *http.Cookie {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, mustPgUUID(t, userID), loginMethodLocal, nil)
+	err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, mustPgUUID(t, userID), loginMethodLocal, nil, env.epoch(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return findCookie(t, rec.Result().Cookies(), sessionCookieName)
+}
+
+// epoch returns the revocation epoch of a login starting now.
+func (env sessionTestEnv) epoch(t *testing.T) revocationEpoch {
+	t.Helper()
+	m, err := readRevocationEpoch(context.Background(), env.dbc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 func TestLoadUserAuth(t *testing.T) {
@@ -528,7 +545,7 @@ func TestUpdateUserWaitsForOrgBeingDeleted(t *testing.T) {
 		default:
 		}
 		var waiting int
-		err := lockPool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FROM user_orgs uo JOIN orgs o%FOR SHARE OF o'").Scan(&waiting)
+		err := lockPool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM user_orgs uo JOIN orgs o%FOR SHARE OF o'").Scan(&waiting)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -955,7 +972,7 @@ func TestStartConsoleSession(t *testing.T) {
 	start := func(t *testing.T, userID string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath, cookies...), env.dbc, env.store, env.preLogin, mustPgUUID(t, userID), loginMethodLocal, nil)
+		err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath, cookies...), env.dbc, env.store, env.preLogin, mustPgUUID(t, userID), loginMethodLocal, nil, env.epoch(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1022,7 +1039,7 @@ func TestStartConsoleSession(t *testing.T) {
 		execSQL(t, env.dbPool, "DELETE FROM users WHERE id = $1", deletedUserID)
 
 		rec := httptest.NewRecorder()
-		err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, mustPgUUID(t, deletedUserID), loginMethodLocal, nil)
+		err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, mustPgUUID(t, deletedUserID), loginMethodLocal, nil, env.epoch(t))
 		if !errors.Is(err, cdnerrors.ErrBadPassword) {
 			t.Fatalf("want ErrBadPassword, got %v", err)
 		}
@@ -1065,7 +1082,7 @@ func TestLoginRacingPasswordChange(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	err = startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey)
+	err = startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey, env.epoch(t))
 	if !errors.Is(err, cdnerrors.ErrBadPassword) {
 		t.Fatalf("want ErrBadPassword, got %v", err)
 	}
@@ -1083,7 +1100,7 @@ func TestLoginRacingPasswordChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey)
+	err = startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey, env.epoch(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2138,7 +2155,7 @@ func TestPasswordChangeEndsEarlierLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey)
+	err = startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, *ad.UserID, loginMethodLocal, verifiedKey, env.epoch(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2696,4 +2713,922 @@ func TestSuperuserMultiOrgLanding(t *testing.T) {
 		jar := loginJar(t, ts.URL, "admin", validAdminPassword)
 		requireRedirect(t, jar, ts.URL+consolePath, "/console/org/org1")
 	})
+}
+
+// jarSessionID returns the session id of the session cookie in jar.
+func jarSessionID(t *testing.T, jar http.CookieJar, tsURL string) string {
+	t.Helper()
+	c := jarCookie(t, jar, tsURL, sessionCookieName)
+	if c == nil {
+		t.Fatal("jar has no session cookie")
+	}
+	tok, err := consolesession.ParseToken(c.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok.ID.String()
+}
+
+func TestAPIUserSessions(t *testing.T) {
+	ts, dbPool := newSessionTestServer(t, testServerInput{})
+	first := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	second := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	admin := loginJar(t, ts.URL, "admin-with-org", validAdminPassword)
+	firstID := jarSessionID(t, first, ts.URL)
+	secondID := jarSessionID(t, second, ts.URL)
+	adminSessionID := jarSessionID(t, admin, ts.URL)
+
+	sessionsURL := ts.URL + "/api/v1/users/" + csMultiOrgUserID + "/sessions"
+
+	status, body := apiJSON(t, http.MethodGet, sessionsURL, "admin", validAdminPassword, nil)
+	if status != http.StatusOK {
+		t.Fatalf("list: got %d: %s", status, body)
+	}
+	var listed []struct {
+		ID          string    `json:"id"`
+		TimeCreated time.Time `json:"time_created"`
+		LastSeen    time.Time `json:"last_seen"`
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil {
+		t.Fatalf("list: %v: %s", err, body)
+	}
+	ids := []string{}
+	for _, s := range listed {
+		if s.TimeCreated.IsZero() || s.LastSeen.IsZero() {
+			t.Fatalf("list: missing times in %s", body)
+		}
+		ids = append(ids, s.ID)
+	}
+	slices.Sort(ids)
+	want := []string{firstID, secondID}
+	slices.Sort(want)
+	if !slices.Equal(ids, want) {
+		t.Fatalf("list: got sessions %v, want %v", ids, want)
+	}
+
+	// Another user's session under this user's URL is not found and stays
+	status, body = apiJSON(t, http.MethodDelete, sessionsURL+"/"+adminSessionID, "admin", validAdminPassword, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("delete of another user's session: got %d: %s", status, body)
+	}
+	requireLoggedIn(t, ts.URL, admin)
+
+	status, body = apiJSON(t, http.MethodDelete, sessionsURL+"/00000000-0000-4000-8000-000000000000", "admin", validAdminPassword, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("delete of unknown session: got %d: %s", status, body)
+	}
+	status, body = apiJSON(t, http.MethodDelete, sessionsURL+"/not-a-uuid", "admin", validAdminPassword, nil)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("delete with malformed session id: got %d: %s", status, body)
+	}
+
+	status, body = apiJSON(t, http.MethodDelete, sessionsURL+"/"+firstID, "admin", validAdminPassword, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete one: got %d: %s", status, body)
+	}
+	requireLoggedOut(t, ts.URL, first)
+	requireLoggedIn(t, ts.URL, second)
+
+	status, body = apiJSON(t, http.MethodDelete, sessionsURL, "admin", validAdminPassword, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete all: got %d: %s", status, body)
+	}
+	requireLoggedOut(t, ts.URL, second)
+	if n := countUserSessions(t, dbPool, csMultiOrgUserID); n != 0 {
+		t.Fatalf("delete all left %d sessions", n)
+	}
+	requireLoggedIn(t, ts.URL, admin)
+
+	unknownUser := ts.URL + "/api/v1/users/00000006-0000-0000-0000-0000000000ff/sessions"
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		status, body = apiJSON(t, method, unknownUser, "admin", validAdminPassword, nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("%s for unknown user: got %d: %s", method, status, body)
+		}
+	}
+	status, body = apiJSON(t, http.MethodDelete, unknownUser+"/"+adminSessionID, "admin", validAdminPassword, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("delete one for unknown user: got %d: %s", status, body)
+	}
+	status, body = apiJSON(t, http.MethodGet, ts.URL+"/api/v1/users/not-a-uuid/sessions", "admin", validAdminPassword, nil)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("list with malformed user id: got %d: %s", status, body)
+	}
+
+	// A non-superuser is refused for every user, existing or not and
+	// including themselves, so the answer tells nothing about who exists
+	victim := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	victimID := jarSessionID(t, victim, ts.URL)
+	for _, userID := range []string{csMultiOrgUserID, username1ID, "00000006-0000-0000-0000-0000000000ff"} {
+		base := ts.URL + "/api/v1/users/" + userID + "/sessions"
+		for _, req := range []struct{ method, url string }{
+			{http.MethodGet, base},
+			{http.MethodDelete, base},
+			{http.MethodDelete, base + "/" + victimID},
+		} {
+			status, body = apiJSON(t, req.method, req.url, "username1", validUserPassword, nil)
+			if status != http.StatusForbidden {
+				t.Fatalf("non-superuser %s %s: got %d: %s", req.method, req.url, status, body)
+			}
+		}
+	}
+	requireLoggedIn(t, ts.URL, victim)
+}
+
+func TestConsoleUserSessions(t *testing.T) {
+	ts, dbPool := newSessionTestServer(t, testServerInput{})
+	admin := loginJar(t, ts.URL, "admin", validAdminPassword)
+	first := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	second := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	firstID := jarSessionID(t, first, ts.URL)
+	secondID := jarSessionID(t, second, ts.URL)
+	adminSessionID := jarSessionID(t, admin, ts.URL)
+
+	sessionsPage := "/console/superuser/users/" + csMultiOrgUserID + "/sessions"
+	sessionsURL := ts.URL + "/console/superuser/users/" + csMultiOrgUserID + "/sessions"
+
+	res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("sessions page: got %d", res.status)
+	}
+	for _, want := range []string{firstID, secondID, "End all sessions"} {
+		if !strings.Contains(res.body, want) {
+			t.Fatalf("sessions page does not show %q", want)
+		}
+	}
+	// The users list links to the page with the number of sessions, and
+	// the edit page no longer has them
+	res = doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users", nil)
+	if !strings.Contains(res.body, `href="`+sessionsPage+`"`) || !strings.Contains(res.body, "Sessions (2)") {
+		t.Fatal("the users list does not link to the sessions page with the session count")
+	}
+	res = doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users/"+csMultiOrgUserID+"/edit", nil)
+	if strings.Contains(res.body, "End all sessions") || strings.Contains(res.body, firstID) {
+		t.Fatal("the edit page still shows sessions")
+	}
+	res = doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil)
+	if strings.Contains(res.body, "(this session)") {
+		t.Fatal("another user's sessions page marks a session as the caller's own")
+	}
+
+	res = doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users/"+csAdminID+"/sessions", nil)
+	if !strings.Contains(res.body, adminSessionID) || !strings.Contains(res.body, "(this session)") {
+		t.Fatal("own sessions page does not mark the current session")
+	}
+	const endAllOwnWarning = "Your current session is one of them, ending them logs you out. Continue?"
+	if !strings.Contains(res.body, endAllOwnWarning) {
+		t.Fatal("own sessions page does not warn that ending all sessions logs out")
+	}
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil); strings.Contains(res.body, endAllOwnWarning) {
+		t.Fatal("another user's sessions page warns about logging out")
+	}
+
+	// End one session
+	res = doConsole(t, admin, http.MethodDelete, sessionsURL+"/"+firstID, nil)
+	if res.status != http.StatusSeeOther || res.location != sessionsPage {
+		t.Fatalf("end one: got %d to %q: %s", res.status, res.location, res.body)
+	}
+	flash := fmt.Sprintf("Session %s of user &#39;multi-org-user&#39; ended.", firstID[:8])
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil); !strings.Contains(res.body, flash) {
+		t.Fatalf("the flash message %q is not on the sessions page", flash)
+	}
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil); strings.Contains(res.body, flash) {
+		t.Fatal("the flash message was shown twice")
+	}
+	requireLoggedOut(t, ts.URL, first)
+	requireLoggedIn(t, ts.URL, second)
+
+	// The same session again, and the caller's own session under another
+	// user's URL: both not found, nothing ended
+	for _, id := range []string{firstID, adminSessionID} {
+		res = doConsole(t, admin, http.MethodDelete, sessionsURL+"/"+id, nil)
+		if res.status != http.StatusOK || !strings.Contains(res.body, "Session not found, it may already have ended.") {
+			t.Fatalf("end %s again: got %d", id, res.status)
+		}
+	}
+	requireLoggedIn(t, ts.URL, admin)
+	requireLoggedIn(t, ts.URL, second)
+
+	// A non-superuser cannot end anyone's sessions
+	user := loginJar(t, ts.URL, "username1", validUserPassword)
+	res = doConsole(t, user, http.MethodDelete, sessionsURL, nil)
+	if res.status == http.StatusSeeOther {
+		t.Fatal("a non-superuser ended sessions")
+	}
+	if n := countUserSessions(t, dbPool, csMultiOrgUserID); n != 1 {
+		t.Fatalf("a non-superuser request changed the sessions, %d left", n)
+	}
+
+	// End all
+	res = doConsole(t, admin, http.MethodDelete, sessionsURL, nil)
+	if res.status != http.StatusSeeOther || res.location != sessionsPage {
+		t.Fatalf("end all: got %d to %q: %s", res.status, res.location, res.body)
+	}
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil); !strings.Contains(res.body, "Ended 1 session(s) of user &#39;multi-org-user&#39;.") {
+		t.Fatal("the end-all flash message is not on the sessions page")
+	}
+	requireLoggedOut(t, ts.URL, second)
+
+	// Nothing left to end is a normal outcome, confirmed like a success
+	res = doConsole(t, admin, http.MethodDelete, sessionsURL, nil)
+	if res.status != http.StatusSeeOther || res.location != sessionsPage {
+		t.Fatalf("end all again: got %d to %q: %s", res.status, res.location, res.body)
+	}
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+sessionsPage, nil); !strings.Contains(res.body, "User &#39;multi-org-user&#39; had no active sessions.") {
+		t.Fatal("the no-sessions confirmation is not on the sessions page")
+	}
+
+	res = doConsole(t, admin, http.MethodDelete, ts.URL+"/console/superuser/users/00000006-0000-0000-0000-0000000000ff/sessions", nil)
+	if res.status != http.StatusOK || !strings.Contains(res.body, consoleUserNotFound) {
+		t.Fatalf("end all for unknown user: got %d", res.status)
+	}
+
+	// Ending all of one's own sessions logs out, without an error on the
+	// way: the flash message for the ended session is dropped
+	res = doConsole(t, admin, http.MethodDelete, ts.URL+"/console/superuser/users/"+csAdminID+"/sessions", nil)
+	if res.status != http.StatusSeeOther {
+		t.Fatalf("end own sessions: got %d: %s", res.status, res.body)
+	}
+	requireLoggedOut(t, ts.URL, admin)
+}
+
+func TestConsolePasswordResetFlashOnEditPage(t *testing.T) {
+	ts, _ := newSessionTestServer(t, testServerInput{})
+	admin := loginJar(t, ts.URL, "admin", validAdminPassword)
+
+	editPage := "/console/superuser/users/" + username1ID + "/edit"
+	res := doConsole(t, admin, http.MethodPost, ts.URL+"/console/superuser/users/"+username1ID+"/reset-password", url.Values{
+		"password":         {"a-new-password-1234"},
+		"confirm-password": {"a-new-password-1234"},
+	})
+	if res.status != http.StatusSeeOther || res.location != editPage {
+		t.Fatalf("reset: got %d to %q: %s", res.status, res.location, res.body)
+	}
+
+	res = doConsole(t, admin, http.MethodGet, ts.URL+editPage, nil)
+	if !strings.Contains(res.body, "has been reset!") {
+		t.Fatal("the password reset flash message is not on the edit page")
+	}
+}
+
+// TestEndUserSessionsWaitsForLogin ends all sessions of a user while a login
+// of that user has inserted its session but not committed. The DELETE alone
+// would not see that row, and the session would outlive "end all". Locking
+// the user row FOR UPDATE first waits for the login, which holds FOR KEY
+// SHARE on it, so its session is ended too.
+func TestEndUserSessionsWaitsForLogin(t *testing.T) {
+	env := newSessionTestEnv(t)
+	ctx := context.Background()
+	logger := env.logger
+	userID := mustPgUUID(t, username1ID)
+
+	// The shared test pool is capped at one connection, which
+	// endUserSessions uses. Hold the login open from a separate pool.
+	loginCfg := env.dbPool.Config().Copy()
+	loginCfg.MaxConns = 2
+	loginPool, err := pgxpool.NewWithConfig(ctx, loginCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loginPool.Close()
+
+	login, err := loginPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rbErr := login.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			t.Logf("unable to roll back login transaction: %v", rbErr)
+		}
+	}()
+	// The same statements as startConsoleSession
+	if _, err := login.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := consolesession.CreateTx(ctx, login, userID); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := endUserSessions(ctx, &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, userID)
+		done <- result{n: n, err: err}
+	}()
+
+	// Wait until endUserSessions is blocked on the login's lock
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case r := <-done:
+			t.Fatalf("endUserSessions finished while a login was in flight: %+v", r)
+		default:
+		}
+		var waiting int
+		err := loginPool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM users WHERE id = $1 FOR UPDATE%'").Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("endUserSessions never waited for the login")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := login.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("endUserSessions: %v", r.err)
+		}
+		if r.n != 1 {
+			t.Fatalf("ended %d sessions, want the login's 1", r.n)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("endUserSessions did not finish after the login committed")
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("the in-flight login's session survived, %d left", n)
+	}
+}
+
+// TestReadRevocationEpochQueryTimeout checks that reading the epoch at the
+// start of a login gives up after the database query timeout, like the
+// password lookup, instead of waiting for the request's deadline.
+func TestReadRevocationEpochQueryTimeout(t *testing.T) {
+	env := newSessionTestEnv(t)
+	dbc, err := newDBConn(env.dbPool, time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = readRevocationEpoch(context.Background(), dbc)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// TestRevocationEpochSequenceUncached checks that the epoch sequence hands
+// out values one at a time. With a cache, a login could read a last value
+// at the end of a block another session reserved, and a later "End all"
+// could take a lower value from that block and not refuse the login.
+func TestRevocationEpochSequenceUncached(t *testing.T) {
+	env := newSessionTestEnv(t)
+	var cacheSize int64
+	err := env.dbPool.QueryRow(context.Background(), "SELECT cache_size FROM pg_sequences WHERE schemaname = current_schema() AND sequencename = 'session_revocation_epoch'").Scan(&cacheSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cacheSize != 1 {
+		t.Fatalf("session_revocation_epoch has CACHE %d, want 1", cacheSize)
+	}
+}
+
+// TestLoginRefusedAfterEndAllSinceStart checks that a login which started
+// before an "End all" for its user cannot create a session afterwards,
+// while logins of other users and logins started later are let through.
+func TestLoginRefusedAfterEndAllSinceStart(t *testing.T) {
+	env := newSessionTestEnv(t)
+	ctx := context.Background()
+	logger := env.logger
+	userID := mustPgUUID(t, username1ID)
+
+	started := env.epoch(t)
+
+	if _, err := endUserSessions(ctx, &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, userID); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	err := startConsoleSession(rec, testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, userID, loginMethodLocal, nil, started)
+	if !errors.Is(err, errSessionsEndedDuringLogin) {
+		t.Fatalf("login started before End all: got %v, want errSessionsEndedDuringLogin", err)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("refused login set cookies: %v", rec.Result().Cookies())
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("refused login left %d sessions", n)
+	}
+
+	err = startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, mustPgUUID(t, csUsername7ID), loginMethodLocal, nil, started)
+	if err != nil {
+		t.Fatalf("End all of another user refused this login: %v", err)
+	}
+
+	env.login(t, username1ID)
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 1 {
+		t.Fatalf("login started after End all: %d sessions, want 1", n)
+	}
+}
+
+// TestLoginWaitingForEndAllIsRefused checks the login that reaches the
+// users row lock while an "End all" holds it: once the End all commits the
+// login reads the epoch it stored and is refused.
+func TestLoginWaitingForEndAllIsRefused(t *testing.T) {
+	env := newSessionTestEnv(t)
+	ctx := context.Background()
+	userID := mustPgUUID(t, username1ID)
+
+	started := env.epoch(t)
+
+	// The shared test pool is capped at one connection, which the login
+	// uses. Hold the End all open from a separate pool.
+	endAllCfg := env.dbPool.Config().Copy()
+	endAllCfg.MaxConns = 2
+	endAllPool, err := pgxpool.NewWithConfig(ctx, endAllCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer endAllPool.Close()
+
+	endAll, err := endAllPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rbErr := endAll.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			t.Logf("unable to roll back End all transaction: %v", rbErr)
+		}
+	}()
+	// The same statements as endUserSessions
+	if _, err := endAll.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := endAll.Exec(ctx, "UPDATE users SET sessions_revoked_epoch = nextval('session_revocation_epoch') WHERE id = $1", userID); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- startConsoleSession(httptest.NewRecorder(), testRequest(t, http.MethodPost, cdntypes.AuthLoginPath), env.dbc, env.store, env.preLogin, userID, loginMethodLocal, nil, started)
+	}()
+
+	// Wait until the login is blocked on the End all's lock
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("login finished while an End all held the user: %v", err)
+		default:
+		}
+		var waiting int
+		err := endAllPool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM users WHERE id = $1 FOR KEY SHARE%'").Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the login never waited for the End all")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := endAll.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errSessionsEndedDuringLogin) {
+			t.Fatalf("login that waited for End all: got %v, want errSessionsEndedDuringLogin", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("login did not finish after the End all committed")
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("refused login left %d sessions", n)
+	}
+}
+
+// TestLocalLoginInterruptedByEndAll checks that a local login whose
+// password check was under way when a superuser ended all of the user's
+// sessions gets no session, and a login page that says why.
+func TestLocalLoginInterruptedByEndAll(t *testing.T) {
+	env := newSessionTestEnv(t)
+	ctx := context.Background()
+	logger := env.logger
+	a2Slots, loginLimiter, loginCache := testLoginDeps(t)
+	handler := loginHandler(env.dbc, a2Slots, loginLimiter, loginCache, env.store, env.preLogin)
+
+	// Take the only argon2 slot, so the login stops at the password
+	// check, after it has read its revocation epoch
+	a2Slots.slots <- struct{}{}
+	var releaseOnce sync.Once
+	releaseSlot := func() { releaseOnce.Do(func() { <-a2Slots.slots }) }
+
+	form := url.Values{"username": {"username1"}, "password": {validUserPassword}}
+	req := httptest.NewRequest(http.MethodPost, cdntypes.AuthLoginPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(zerolog.New(zerolog.NewTestWriter(t)).WithContext(req.Context()))
+
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(rec, req)
+	}()
+	// If the test fails early, let the login finish before the database
+	// is closed and the test's logger goes away
+	t.Cleanup(func() {
+		releaseSlot()
+		<-done
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	for a2Slots.waiting.Load() == 0 {
+		select {
+		case <-done:
+			t.Fatalf("login finished before the password check: %d %s", rec.Code, rec.Body.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("login never waited for the password check")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := endUserSessions(ctx, &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, mustPgUUID(t, username1ID)); err != nil {
+		t.Fatal(err)
+	}
+	releaseSlot()
+
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("login did not finish after the password check was let through")
+	}
+
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), loginInterruptedMsg) {
+		t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			t.Fatalf("interrupted login set a session cookie: %v", c)
+		}
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("interrupted login left %d sessions", n)
+	}
+}
+
+// fakeOIDCProvider answers the token endpoint of a code exchange with an ID
+// token for subject, signed with a key only the test's verifier trusts.
+// Before answering it reports on exchanging and waits for unblock.
+type fakeOIDCProvider struct {
+	server      *httptest.Server
+	verifier    *oidc.IDTokenVerifier
+	config      oauth2.Config
+	exchanging  chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+// unblock lets the token endpoint answer. It may be called more than once.
+func (p *fakeOIDCProvider) unblock() {
+	p.releaseOnce.Do(func() { close(p.release) })
+}
+
+func newFakeOIDCProvider(t *testing.T, subject string, username string, nonce string) *fakeOIDCProvider {
+	t.Helper()
+	const clientID = "sunet-cdn-manager-test"
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := &fakeOIDCProvider{
+		exchanging: make(chan struct{}, 1),
+		release:    make(chan struct{}),
+	}
+	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token" {
+			http.NotFound(w, r)
+			return
+		}
+		p.exchanging <- struct{}{}
+		<-p.release
+
+		now := time.Now()
+		tok, err := jwt.NewBuilder().
+			Issuer(p.server.URL).
+			Audience([]string{clientID}).
+			Subject(subject).
+			IssuedAt(now).
+			Expiration(now.Add(time.Minute)).
+			Claim("nonce", nonce).
+			Claim("preferred_username", username).
+			Build()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		signed, err := jwt.Sign(tok, jwt.WithKey(jwa.RS256(), key))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		err = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "access",
+			"token_type":   "Bearer",
+			"expires_in":   60,
+			"id_token":     string(signed),
+		})
+		if err != nil {
+			t.Errorf("fake OIDC provider: unable to write token response: %v", err)
+		}
+	}))
+	// Close waits for the requests in flight, so a test that fails
+	// while the token endpoint waits would hang without the unblock
+	t.Cleanup(func() {
+		p.unblock()
+		p.server.Close()
+	})
+
+	p.verifier = oidc.NewVerifier(p.server.URL, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{&key.PublicKey}}, &oidc.Config{ClientID: clientID})
+	p.config = oauth2.Config{
+		ClientID:    clientID,
+		Endpoint:    oauth2.Endpoint{AuthURL: p.server.URL + "/auth", TokenURL: p.server.URL + "/token", AuthStyle: oauth2.AuthStyleInParams},
+		RedirectURL: "https://manager.example/auth" + keycloakCallbackPath,
+	}
+	return p
+}
+
+// TestOIDCCallbackRefusedWhenSessionsEndedDuringExchange checks that a
+// Keycloak login whose code exchange was under way when a superuser ended
+// all of the user's sessions does not create a session: the user may have
+// been disabled in Keycloak just before, after the exchange had started.
+func TestOIDCCallbackRefusedWhenSessionsEndedDuringExchange(t *testing.T) {
+	const (
+		subject  = "5d0c6a52-5e0f-4b0e-9a57-5b2f5e4c1e11"
+		username = "kc-race-user"
+		nonce    = "race-nonce"
+		state    = "race-state"
+	)
+
+	for _, endAll := range []bool{false, true} {
+		t.Run(fmt.Sprintf("end all during exchange %v", endAll), func(t *testing.T) {
+			env := newSessionTestEnv(t)
+			ctx := context.Background()
+			logger := env.logger
+
+			userID, _, err := addKeycloakUser(ctx, env.dbc, subject, username)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			provider := newFakeOIDCProvider(t, subject, username, nonce)
+			handler := oauth2CallbackHandler(provider.server.Client(), env.preLogin, env.store, provider.config, provider.verifier, env.dbc)
+			cookie := writePreLogin(t, env.preLogin, preLoginData{OIDC: &oidcCallbackData{State: state, Nonce: nonce, PKCEVerifier: strings.Repeat("v", 43)}})
+
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				handler.ServeHTTP(rec, testRequest(t, http.MethodGet, "/auth"+keycloakCallbackPath+"?code=abc&state="+state, cookie))
+			}()
+			// If the test fails early, let the callback finish before
+			// the database is closed and the test's logger goes away
+			t.Cleanup(func() {
+				provider.unblock()
+				<-done
+			})
+
+			select {
+			case <-provider.exchanging:
+			case <-done:
+				t.Fatalf("callback finished before exchanging the code: %d %s", rec.Code, rec.Body.String())
+			case <-time.After(10 * time.Second):
+				t.Fatal("callback never exchanged the code")
+			}
+			if endAll {
+				if _, err := endUserSessions(ctx, &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, userID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider.unblock()
+			<-done
+
+			n := countUserSessions(t, env.dbPool, userID.String())
+			if !endAll {
+				if rec.Code != http.StatusFound || n != 1 {
+					t.Fatalf("undisturbed login: got %d with %d sessions, want %d with 1: %s", rec.Code, n, http.StatusFound, rec.Body.String())
+				}
+				return
+			}
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), loginInterruptedMsg) {
+				t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+			}
+			if n != 0 {
+				t.Fatalf("login interrupted by End all left %d sessions", n)
+			}
+		})
+	}
+}
+
+// TestEndUserSessionsSurviveCancel checks that a revocation is carried out
+// when the request is cancelled, e.g. because the client disconnected.
+func TestEndUserSessionsSurviveCancel(t *testing.T) {
+	env := newSessionTestEnv(t)
+	logger := env.logger
+	userID := mustPgUUID(t, username1ID)
+	superuser := cdntypes.AuthData{Superuser: true}
+
+	cookie := env.login(t, username1ID)
+	tok, err := consolesession.ParseToken(cookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := endUserSession(cancelled, &logger, env.dbc, env.store, superuser, userID, tok.ID); err != nil {
+		t.Fatalf("endUserSession with a cancelled request: %v", err)
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("endUserSession left %d sessions", n)
+	}
+
+	env.login(t, username1ID)
+	n, err := endUserSessions(cancelled, &logger, env.dbc, env.store, superuser, userID)
+	if err != nil || n != 1 {
+		t.Fatalf("endUserSessions with a cancelled request: n=%d err=%v", n, err)
+	}
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("endUserSessions left %d sessions", n)
+	}
+}
+
+// TestEndUserSessionLogsTargetSession checks that the ended session is
+// logged as target_session_id: console request loggers already carry the
+// caller's own session as session_id, and zerolog does not deduplicate keys.
+func TestEndUserSessionLogsTargetSession(t *testing.T) {
+	env := newSessionTestEnv(t)
+	userID := mustPgUUID(t, username1ID)
+
+	cookie := env.login(t, username1ID)
+	tok, err := consolesession.ParseToken(cookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).With().Str("session_id", "the-callers-session").Logger()
+	if err := endUserSession(context.Background(), &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, userID, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	line := buf.String()
+	if !strings.Contains(line, `"message":"session_revoked"`) || !strings.Contains(line, `"reason":"admin"`) {
+		t.Fatalf("not logged as session_revoked with reason admin, like other forced revocations: %s", line)
+	}
+	if !strings.Contains(line, `"target_session_id":"`+tok.ID.String()+`"`) {
+		t.Fatalf("ended session not logged as target_session_id: %s", line)
+	}
+	if strings.Count(line, `"session_id"`) != 1 {
+		t.Fatalf("session_id appears more than once: %s", line)
+	}
+}
+
+// TestEndUserSessionsLogsRevoked checks that ending all sessions is logged
+// like the other forced revocations (password, role or org change).
+func TestEndUserSessionsLogsRevoked(t *testing.T) {
+	env := newSessionTestEnv(t)
+	env.login(t, username1ID)
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+	if _, err := endUserSessions(context.Background(), &logger, env.dbc, env.store, cdntypes.AuthData{Superuser: true}, mustPgUUID(t, username1ID)); err != nil {
+		t.Fatal(err)
+	}
+
+	line := buf.String()
+	for _, want := range []string{`"message":"session_revoked"`, `"reason":"admin"`, `"count":1`, `"target_user_id":"` + username1ID + `"`} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("missing %s in %s", want, line)
+		}
+	}
+}
+
+// TestConsoleUserSessionsFlashScopedToUser checks that a confirmation for
+// one user's sessions page is not taken by another user's sessions page
+// loaded first,
+// e.g. in another tab.
+func TestConsoleUserSessionsFlashScopedToUser(t *testing.T) {
+	ts, _ := newSessionTestServer(t, testServerInput{})
+	admin := loginJar(t, ts.URL, "admin", validAdminPassword)
+	victim := loginJar(t, ts.URL, "multi-org-user", validUserPassword)
+	victimID := jarSessionID(t, victim, ts.URL)
+
+	res := doConsole(t, admin, http.MethodDelete, ts.URL+"/console/superuser/users/"+csMultiOrgUserID+"/sessions/"+victimID, nil)
+	if res.status != http.StatusSeeOther {
+		t.Fatalf("end session: got %d", res.status)
+	}
+
+	const flash = "of user &#39;multi-org-user&#39; ended."
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users/"+username1ID+"/sessions", nil); strings.Contains(res.body, flash) {
+		t.Fatal("another user's sessions page showed the confirmation")
+	}
+	if res := doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users/"+csMultiOrgUserID+"/sessions", nil); !strings.Contains(res.body, flash) {
+		t.Fatal("the confirmation is not on the user's sessions page")
+	}
+}
+
+// consoleRequestAs returns a console request carrying what
+// consoleSessionMiddleware would put in its context, with chi URL params.
+func consoleRequestAs(ctx context.Context, method string, target string, ad cdntypes.AuthData, sh *sessionHandle, params map[string]string) *http.Request {
+	rctx := chi.NewRouteContext()
+	for k, v := range params {
+		rctx.URLParams.Add(k, v)
+	}
+	ctx = context.WithValue(ctx, chi.RouteCtxKey, rctx)
+	ctx = context.WithValue(ctx, authDataKey{}, ad)
+	ctx = context.WithValue(ctx, sessionHandleKey{}, sh)
+	return httptest.NewRequestWithContext(ctx, method, target, nil)
+}
+
+// TestConsoleEndSessionsSurviveCancel checks that the console handlers end
+// sessions even when the request is cancelled before they start, e.g.
+// because the client disconnected: the user lookup before the delete must
+// not give up either.
+func TestConsoleEndSessionsSurviveCancel(t *testing.T) {
+	env := newSessionTestEnv(t)
+	adminCookie := env.login(t, csAdminID)
+	adminTok, err := consolesession.ParseToken(adminCookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ad := cdntypes.AuthData{Superuser: true, UserID: new(mustPgUUID(t, csAdminID))}
+	sh := &sessionHandle{store: env.store, id: adminTok.ID}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	victim := env.login(t, username1ID)
+	victimTok, err := consolesession.ParseToken(victim.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := consoleRequestAs(cancelled, http.MethodDelete, "/", ad, sh, map[string]string{"userID": username1ID, "sessionID": victimTok.ID.String()})
+	consoleUserSessionDeleteHandler(env.dbc).ServeHTTP(httptest.NewRecorder(), r)
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("end one with a cancelled request left %d sessions", n)
+	}
+
+	env.login(t, username1ID)
+	r = consoleRequestAs(cancelled, http.MethodDelete, "/", ad, sh, map[string]string{"userID": username1ID})
+	consoleUserSessionsDeleteHandler(env.dbc).ServeHTTP(httptest.NewRecorder(), r)
+	if n := countUserSessions(t, env.dbPool, username1ID); n != 0 {
+		t.Fatalf("end all with a cancelled request left %d sessions", n)
+	}
+}
+
+// TestUserSessionsDataUserGone checks that the sessions page does not fail
+// for a user deleted after the page loaded the user: the page has already
+// decided the user exists, and the sessions are simply gone.
+func TestUserSessionsDataUserGone(t *testing.T) {
+	env := newSessionTestEnv(t)
+	adminCookie := env.login(t, csAdminID)
+	adminTok, err := consolesession.ParseToken(adminCookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := &sessionHandle{store: env.store, id: adminTok.ID}
+
+	data, err := userSessionsData(context.Background(), cdntypes.AuthData{Superuser: true}, sh, mustPgUUID(t, "00000006-0000-0000-0000-0000000000ff"), nil, "")
+	if err != nil {
+		t.Fatalf("sessions of a user that no longer exists: %v", err)
+	}
+	if len(data.Sessions) != 0 {
+		t.Fatalf("got sessions for a user that does not exist: %+v", data.Sessions)
+	}
+}
+
+func TestConsoleUserSessionsPageRefusals(t *testing.T) {
+	ts, _ := newSessionTestServer(t, testServerInput{})
+	admin := loginJar(t, ts.URL, "admin", validAdminPassword)
+	user := loginJar(t, ts.URL, "username1", validUserPassword)
+
+	res := doConsole(t, admin, http.MethodGet, ts.URL+"/console/superuser/users/00000006-0000-0000-0000-0000000000ff/sessions", nil)
+	if res.status != http.StatusOK || !strings.Contains(res.body, consoleUserNotFound) {
+		t.Fatalf("unknown user: got %d", res.status)
+	}
+
+	res = doConsole(t, user, http.MethodGet, ts.URL+"/console/superuser/users/"+username1ID+"/sessions", nil)
+	if res.status != http.StatusForbidden {
+		t.Fatalf("non-superuser: got %d", res.status)
+	}
 }

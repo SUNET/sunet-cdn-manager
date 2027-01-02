@@ -1467,6 +1467,8 @@ templ LoginPage(msg LoginPageMessage) {
 							<div class="login-error" role="alert">Too many login attempts, try again later.</div>
 						case LoginPageBusy:
 							<div class="login-error" role="alert">Server busy, try again shortly.</div>
+						case LoginPageInterrupted:
+							<div class="login-error" role="alert">Your sessions were ended while you were logging in. Please log in again.</div>
 					}
 					<form method="post" action={ templ.URL(cdntypes.AuthLoginPath) }>
 						<label for="username">
@@ -1988,7 +1990,7 @@ templ ConsoleErrorContent(errorMessage string) {
 	</article>
 }
 
-templ UsersContent(users []cdntypes.UserListItem, flashMessages []string, errorMessage string) {
+templ UsersContent(users []cdntypes.UserListItem, sessionCounts map[string]int64, flashMessages []string, errorMessage string) {
 	@flashMessagesComponent(flashMessages)
 	if errorMessage != "" {
 		<span class="error-text" role="alert" aria-live="polite">{ errorMessage }</span>
@@ -2023,9 +2025,24 @@ templ UsersContent(users []cdntypes.UserListItem, flashMessages []string, errorM
 						</td>
 						<td>{ user.AuthProvider }</td>
 						<td>
-							<a href={ templ.URL(fmt.Sprintf("/console/superuser/users/%s/edit", user.ID.String())) } role="button" class="secondary">Edit</a>
+							// Each accessible name adds the user, so the controls of
+							// different rows differ for screen readers, and starts
+							// with the visible text, which voice control users speak.
+							<a
+								href={ templ.URL(fmt.Sprintf("/console/superuser/users/%s/edit", user.ID.String())) }
+								role="button"
+								class="secondary"
+								aria-label={ "Edit " + user.DisplayName }
+							>Edit</a>
+							<a
+								href={ templ.URL(fmt.Sprintf("/console/superuser/users/%s/sessions", user.ID.String())) }
+								role="button"
+								class="secondary"
+								aria-label={ fmt.Sprintf("Sessions (%d) of %s", sessionCounts[user.ID.String()], user.DisplayName) }
+							>Sessions ({ strconv.FormatInt(sessionCounts[user.ID.String()], 10) })</a>
 							<button
 								type="button"
+								aria-label={ "Delete " + user.DisplayName }
 								hx-delete={ string(templ.URL(fmt.Sprintf("/console/superuser/users/%s", user.ID.String()))) }
 								hx-target="body"
 								hx-confirm={ fmt.Sprintf("Are you sure you want to delete user '%s'?", user.DisplayName) }
@@ -2088,7 +2105,8 @@ templ CreateUserContent(formData UserFormData, roles []cdntypes.Role, orgs []cdn
 	</form>
 }
 
-templ EditUserContent(formData UserFormData, roles []cdntypes.Role, orgs []cdntypes.Org, authProvider string, userID string, passwordResetData PasswordResetFormData) {
+templ EditUserContent(formData UserFormData, roles []cdntypes.Role, orgs []cdntypes.Org, authProvider string, userID string, passwordResetData PasswordResetFormData, flashMessages []string) {
+	@flashMessagesComponent(flashMessages)
 	if formData.Errors.ServerError != "" {
 		<span class="error-text" role="alert" aria-live="polite">{ formData.Errors.ServerError }</span>
 	}
@@ -2152,4 +2170,77 @@ templ EditUserContent(formData UserFormData, roles []cdntypes.Role, orgs []cdnty
 			<button type="submit">Reset password</button>
 		</form>
 	}
+}
+
+// UserSessionsContent lists the console sessions of a user, for every auth
+// provider: a user disabled in Keycloak keeps their sessions until they time
+// out, and this is where a superuser ends them right away. It is a page of
+// its own rather than part of the edit page, so ending sessions never
+// replaces a user form with unsaved changes.
+templ UserSessionsContent(userID string, sessions UserSessionsData) {
+	@flashMessagesComponent(sessions.FlashMessages)
+	if sessions.ErrorMessage != "" {
+		<span class="error-text" role="alert" aria-live="polite">{ sessions.ErrorMessage }</span>
+	}
+	if len(sessions.Sessions) == 0 {
+		<p>No active sessions</p>
+	} else {
+		<table>
+			<thead>
+				<tr>
+					<th>Session</th>
+					<th>Created</th>
+					<th>Last seen</th>
+					<th>Actions</th>
+				</tr>
+			</thead>
+			<tbody>
+				for _, session := range sessions.Sessions {
+					<tr>
+						<td>
+							<code>{ session.ID }</code>
+							if session.ID == sessions.CurrentSessionID {
+								(this session)
+							}
+						</td>
+						<td>{ session.TimeCreated }</td>
+						<td>{ session.LastSeen }</td>
+						<td>
+							<button
+								type="button"
+								class="secondary"
+								aria-label={ "End session " + session.ID }
+								hx-delete={ string(templ.URL(fmt.Sprintf("/console/superuser/users/%s/sessions/%s", userID, session.ID))) }
+								hx-target="body"
+								if session.ID == sessions.CurrentSessionID {
+									hx-confirm="This is your current session, ending it logs you out. Continue?"
+								} else {
+									hx-confirm="Are you sure you want to end this session?"
+								}
+								hx-disabled-elt="this"
+							>
+								End
+							</button>
+						</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+	// Offered even when nothing is listed: a login in flight has not
+	// committed its session yet, and ending all sessions waits for it and
+	// ends that session too.
+	<button
+		type="button"
+		hx-delete={ string(templ.URL(fmt.Sprintf("/console/superuser/users/%s/sessions", userID))) }
+		hx-target="body"
+		if sessions.HasCurrent() {
+			hx-confirm="Your current session is one of them, ending them logs you out. Continue?"
+		} else {
+			hx-confirm="Are you sure you want to end all sessions of this user?"
+		}
+		hx-disabled-elt="this"
+	>
+		End all sessions
+	</button>
 }
